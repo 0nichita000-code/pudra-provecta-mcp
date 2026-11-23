@@ -22,7 +22,7 @@ export function publicProducts(articles,balances,{simpleArticle,idOf,asArray}){
   return [{id:String(p.id),name:String(p.name),barcode:String(p.barcode||''),code:String(p.code||''),price:Number.isFinite(price)&&price>=0?price:null,quantity,photo:typeof p.photo==='string'&&/^https:\/\//i.test(p.photo)?p.photo:''}];
  }).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
 }
-export function createShopCatalog({getArticles,simpleArticle,idOf,asArray,apiGet,getCachedStocks,getStockCacheState}){
+export function createShopCatalog({getArticles,simpleArticle,idOf,asArray,apiGet,getCachedStocks,getStockCacheState,enrichPhotos}){
  let snapshot=null,running=null,lastError=false,branchSnapshot=null,branchRunning=null;
  async function refreshBranches(){
   if(branchRunning)return branchRunning;
@@ -34,7 +34,9 @@ export function createShopCatalog({getArticles,simpleArticle,idOf,asArray,apiGet
    const [articles,balances]=await Promise.all([getArticles(true),apiGet('/v1/resume/currentBalance',{depotId:[SHOP_DEPOT]})]);
    if(!Array.isArray(articles)||!articles.length||balances===null||balances===undefined)throw Error('Incomplete source');
    const rows=asArray(balances);if(!Array.isArray(balances)&&!rows.length)throw Error('Unrecognized source');
-   const products=publicProducts(articles,balances,{simpleArticle,idOf,asArray});
+   const rawProducts=publicProducts(articles,balances,{simpleArticle,idOf,asArray});
+   // Gallery lookup belongs to the periodic shop refresh, never to stock scans.
+   const products=enrichPhotos?await enrichPhotos(rawProducts,{timeoutMs:8000}):rawProducts;
    snapshot={products,updatedAt:new Date().toISOString()};lastError=false;
   }catch{lastError=true;}finally{running=null;}})();return running;
  }

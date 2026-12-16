@@ -77,10 +77,10 @@ export function buildAlerts(previous,current,documents,lots){
 
 export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,apiGet,asArray,publicBase}){
  const token=process.env.PUDRA_TELEGRAM_TOKEN||'',pair=process.env.PUDRA_TELEGRAM_PAIR_CODE||'';
- const db=process.env.STOCK_DATABASE_URL||process.env.DATABASE_URL;
+ const db=process.env.PUDRA_TELEGRAM_DATABASE_URL||'';
  const enabled=!!(token&&pair&&publicBase);
  const secret=enabled?createHmac('sha256',token).update(pair).digest('hex'):'';
- const pool=enabled&&db?new Pool({connectionString:db,ssl:process.env.STOCK_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
+ const pool=enabled&&db?new Pool({connectionString:db,ssl:process.env.PUDRA_TELEGRAM_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
  if(pool)pool.on('error',()=>console.warn('[Telegram] database connection error'));
  let initPromise,running=false,lastError='',lastCheck=0,employeeAt=0,employeeNames={},temporaryTestChat='',temporaryTests=new Set();
  try{employeeNames=JSON.parse(process.env.PUDRA_TELEGRAM_EMPLOYEES||'{}')}catch{}

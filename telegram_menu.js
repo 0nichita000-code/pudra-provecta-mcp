@@ -1,4 +1,5 @@
 // Private owner-only Telegram business menu. All business figures are read-only.
+import {dailyWorkbook} from './telegram_xlsx.js';
 const zone='Europe/Chisinau';
 const stores=['PUDRA ORHEI','PUDRA GLODENI','PUDRA BALTI','PUDRA BALTI PINK'];
 const label=n=>({'PUDRA ORHEI':'Оргеев','PUDRA GLODENI':'Глодяны','PUDRA BALTI':'Бельцы MAFIA','PUDRA BALTI PINK':'Бельцы PINK','DEPOZIT RISCANI':'Центральный склад'}[n]||n);
@@ -10,23 +11,23 @@ const stamp=x=>new Intl.DateTimeFormat('ru-RU',{timeZone:zone,dateStyle:'short',
 const day=x=>new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit'}).format(x);
 const isoDay=(d,delta)=>new Date(Date.parse(d+'T12:00:00Z')+delta*86400000).toISOString().slice(0,10);
 const localMidnight=d=>{const raw=Date.parse(d+'T00:00:00Z');const off=new Intl.DateTimeFormat('en',{timeZone:zone,timeZoneName:'longOffset'}).formatToParts(new Date(raw)).find(p=>p.type==='timeZoneName')?.value||'GMT+00:00';const m=/GMT([+-])(\d\d):(\d\d)/.exec(off);return raw-(m?(m[1]==='-'?-1:1)*(Number(m[2])*60+Number(m[3]))*60000:0)};
-export const mainKeyboard={keyboard:[['📊 Продажи','📦 Остатки'],['🔔 Уведомления','🎯 Планы'],['🚚 Пополнение','👥 Сотрудники'],['📈 Аналитика','⚙️ Настройки'],['🏠 Главное меню']],resize_keyboard:true,is_persistent:true,input_field_placeholder:'Выберите раздел'};
+export const mainKeyboard={keyboard:[['📊 Продажи','📦 Остатки'],['🔔 Уведомления','🎯 Планы'],['🚚 Пополнение','👥 Сотрудники'],['📈 Аналитика','⚙️ Настройки'],['📑 Отчёты','🔽 Скрыть меню'],['🏠 Главное меню']],resize_keyboard:true,is_persistent:false,input_field_placeholder:'Выберите раздел'};
 const inline=rows=>({inline_keyboard:rows.map(r=>r.map(([text,callback_data])=>({text,callback_data})))});
 const back=[['🏠 Главное меню','home']];
 const menus={
- sales:[[['Сегодня','sales:today'],['Вчера','sales:yesterday']],[['Этот месяц','sales:month']],[['ТОП товаров сегодня','top:today']],back],
+ sales:[[['Сегодня','sales:today'],['Вчера','sales:yesterday']],[['Этот месяц','sales:month']],[['ТОП товаров сегодня','top:today']],[['📑 Отчёт по магазину','daily:choose']],back],
  stocks:[[['🔍 Найти товар','search'],['🔴 Минусовые','stock:negative']],[['🟠 Нулевые','stock:zero'],['🟡 Осталась 1 шт.','stock:one']],back],
  alerts:[[['История уведомлений','history'],['Проверка доставки','test']],[['Настройки типов','alertsettings']],back],
  plans:[[['Выполнение за месяц','plans:show']],[['Установить план','plans:edit']],back],
  replenish:[[['Пополнить со склада','stock:replenish']],back],
  employees:[[['Кассиры сегодня','employees:today']],back],
  analytics:[[['Средний чек и выручка','analytics:today']],[['За месяц','analytics:month'],['ТОП товаров сегодня','top:today']],back],
- settings:[[['Статус подключения','status'],['Тест уведомления','test']],[['Типы уведомлений','alertsettings']],back]
+ settings:[[['Статус подключения','status'],['Тест уведомления','test']],[['Типы уведомлений','alertsettings']],[['🔽 Скрыть меню','hide']],back]
 };
 const names={'📊 Продажи':'sales','📦 Остатки':'stocks','🔔 Уведомления':'alerts','🎯 Планы':'plans','🚚 Пополнение':'replenish','👥 Сотрудники':'employees','📈 Аналитика':'analytics','⚙️ Настройки':'settings'};
 const titles={sales:'📊 ПРОДАЖИ',stocks:'📦 ОСТАТКИ',alerts:'🔔 УВЕДОМЛЕНИЯ',plans:'🎯 ПЛАНЫ ПРОДАЖ',replenish:'🚚 ПОПОЛНЕНИЕ',employees:'👥 СОТРУДНИКИ',analytics:'📈 АНАЛИТИКА',settings:'⚙️ НАСТРОЙКИ'};
-export function createBusinessMenu({send,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName,pool}){
- const pending=new Map(),cache=new Map(),inflight=new Map();
+export function createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName,pool}){
+ const pending=new Map(),cache=new Map(),inflight=new Map(),dailyCache=new Map(),dailyInflight=new Map();
  const home=chat=>send(chat,'PUDRA | BUSINESS CONTROL\n\nВыберите нужный раздел. Данные продаж и остатков поступают из Provecta.',mainKeyboard);
  const section=(chat,key)=>send(chat,titles[key]+'\nВыберите действие.',inline(menus[key]));
  function window(period){
@@ -72,6 +73,44 @@ export function createBusinessMenu({send,getSnapshot,getArticlesCached,getDocume
   return send(chat,lines.join('\n'),inline(menus.sales));
  }
  function snapshot(){const s=getSnapshot();if(!s)throw Error('Остатки ещё синхронизируются');return s}
+ const finite=v=>v===null||v===undefined||String(v).trim()===''?null:Number.isFinite(Number(v))?Number(v):null;
+ const rounded=n=>Math.round(n*100)/100;
+ const dailyButtons=()=>inline([...stores.map((n,i)=>[[label(n),'daily:store:'+i]]),back]);
+ async function dailyLots(period){
+  const data=await docs(period),key=period+'|'+data.window.d;
+  const saved=dailyCache.get(key);if(saved&&saved.data===data)return saved;
+  if(dailyInflight.has(key))return dailyInflight.get(key);
+  const job=(async()=>{
+   const rows=await getLots(new Date(data.window.from).toISOString(),new Date(data.window.to).toISOString());
+   const seen=new Set(rows.map(l=>id(l.Document??l.document??l.DocumentId??l.documentId)));
+   if(data.docs.some(r=>r.sign>0&&!seen.has(id(r.d))))throw Error('Incomplete receipt lines');
+   const out={data,rows};dailyCache.set(key,out);return out;
+  })().finally(()=>dailyInflight.delete(key));
+  dailyInflight.set(key,job);return job;
+ }
+ async function dailyReport(chat,storeIndex,period){
+  const s=snapshot(),name=stores[storeIndex],shop=s.depots.find(d=>d.name===name),warehouse=s.depots.find(d=>d.name==='DEPOZIT RISCANI');
+  if(!shop||!warehouse)throw Error('Missing verified depot');
+  const {data,rows}=await dailyLots(period),map=articleMap(),selected=new Map(data.docs.filter(r=>r.location===shop.id&&r.sign>0).map(r=>[id(r.d),r]));
+  const groups=new Map();
+  for(const l of rows){
+   if(!selected.has(id(l.Document??l.document??l.DocumentId??l.documentId)))continue;
+   const a=id(l.Article??l.article??l.ArticleId??l.articleId),n=Math.abs(Number(l.Quantity??l.quantity)),p=finite(l.DebitPrice??l.debitPrice),sum=finite(l.DebitSum??l.debitSum);
+   if(!a||!Number.isFinite(n)||n===0)continue;
+   const k=a+'|'+String(p),r=groups.get(k)||{a,p,n:0,sum:0,valid:true};
+   r.n+=n;if(sum===null)r.valid=false;else r.sum+=sum;
+   groups.set(k,r);
+  }
+  const items=[...groups.values()].sort((a,b)=>aname(map,a.a).localeCompare(aname(map,b.a),'ru'));
+  const header=['Штрихкод','Название товара','Розничная цена, MDL','Продано, шт.','Остаток магазина, шт.','Остаток склада, шт.','Цена по чеку, MDL','Сумма продажи, MDL','Статус остатка'];
+  const table=[header,...items.map(r=>{const n=quantity(shop,r.a);return [String(barcode(map,r.a)),aname(map,r.a),finite(map.get(r.a)?.Price??map.get(r.a)?.price)??'',r.n,n,quantity(warehouse,r.a),r.p??'',r.valid?rounded(r.sum):'',n<0?'МИНУС':n===0?'НОЛЬ':n===1?'1 шт.':'В наличии']})];
+  const unique=new Set(items.map(r=>r.a));
+  const meta=[['Параметр','Значение'],['Магазин',label(name)],['Дата продаж',data.window.d],['Продажи до',stamp(data.window.to)],['Остатки магазина на',stamp(shop.end)],['Остатки склада на',stamp(warehouse.end)],['Чеков',selected.size],['Уникальных проданных товаров',unique.size],['Продано единиц',items.reduce((n,r)=>n+r.n,0)],['Источник','Provecta, проведённые кассовые продажи'],['Важно','Остатки текущие на указанные моменты, не исторические на конец дня. Возвраты в список проданных товаров не включены.'],['Группировка','Один товар с разными ценами по чеку показан отдельными строками; остатки не суммировать.']];
+  const filename='PUDRA_'+['ORHEI','GLODENI','MAFIA','PINK'][storeIndex]+'_'+data.window.d+'.xlsx';
+  const zeros=[...unique].filter(a=>quantity(shop,a)===0).length,neg=[...unique].filter(a=>quantity(shop,a)<0).length;
+  const caption='📑 '+label(name)+' — '+data.window.d+'\nЧеков: '+selected.size+' | товаров: '+unique.size+'\n🔴 Минус: '+neg+' | 🟠 Ноль: '+zeros+'\nОстатки магазина: '+stamp(shop.end)+'\nОстатки склада: '+stamp(warehouse.end)+'\nExcel содержит все проданные товары за выбранный день.';
+  await sendDocument(chat,filename,dailyWorkbook(table,meta),caption);
+ }
  const articleMap=()=>new Map((getArticlesCached()||[]).map(a=>[id(a),a]));
  const aname=(map,a)=>map.get(a)?.Name??map.get(a)?.name??a;
  const barcode=(map,a)=>map.get(a)?.Barcode??map.get(a)?.barcode??'—';
@@ -135,6 +174,10 @@ export function createBusinessMenu({send,getSnapshot,getArticlesCached,getDocume
   const v=String(text||'').trim();
   try{
    if(v==='🏠 Главное меню'||v==='/menu'||v==='home'){pending.delete(chat);await home(chat);return true}
+   if(v==='🔽 Скрыть меню'||v==='/hide'||v==='hide'){pending.delete(chat);await send(chat,'Меню скрыто. Уведомления продолжают поступать. Чтобы вернуть меню, отправьте /menu.',{remove_keyboard:true});return true}
+   if(v==='📑 Отчёты'||v==='/report'||v==='daily:choose'){pending.delete(chat);await send(chat,'📑 ДНЕВНОЙ ОТЧЁТ\nВыберите магазин.',dailyButtons());return true}
+   if(/^daily:store:[0-3]$/.test(v)){const i=v.split(':')[2];await send(chat,'📑 '+label(stores[Number(i)])+'\nВыберите день.',inline([[['Сегодня','daily:file:'+i+':today'],['Вчера','daily:file:'+i+':yesterday']],[['Другой магазин','daily:choose']],back]));return true}
+   if(/^daily:file:[0-3]:(today|yesterday)$/.test(v)){const [, ,i,p]=v.split(':');await dailyReport(chat,Number(i),p);return true}
    if(names[v]){pending.delete(chat);await section(chat,names[v]);return true}
    if(v==='search'||v==='/stock'){pending.set(chat,'search');await send(chat,'Введите название, артикул или штрихкод товара.',inline([back]));return true}
    if(v.startsWith('/stock ')){await search(chat,v.slice(7));return true}

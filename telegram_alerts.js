@@ -78,13 +78,14 @@ export function buildAlerts(previous,current,documents,lots){
 export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,apiGet,asArray,publicBase}){
  const token=process.env.PUDRA_TELEGRAM_TOKEN||'',pair=process.env.PUDRA_TELEGRAM_PAIR_CODE||'';
  const db=process.env.STOCK_DATABASE_URL||process.env.DATABASE_URL;
- const enabled=!!(token&&pair&&db&&publicBase);
+ const enabled=!!(token&&pair&&publicBase);
  const secret=enabled?createHmac('sha256',token).update(pair).digest('hex'):'';
- const pool=enabled?new Pool({connectionString:db,ssl:process.env.STOCK_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
+ const pool=enabled&&db?new Pool({connectionString:db,ssl:process.env.STOCK_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
  if(pool)pool.on('error',()=>console.warn('[Telegram] database connection error'));
- let initPromise,running=false,lastError='',lastCheck=0,employeeAt=0,employeeNames={};
+ let initPromise,running=false,lastError='',lastCheck=0,employeeAt=0,employeeNames={},temporaryTestChat='',temporaryTests=new Set();
  try{employeeNames=JSON.parse(process.env.PUDRA_TELEGRAM_EMPLOYEES||'{}')}catch{}
  function init(){
+  if(!pool)return Promise.reject(Object.assign(Error('Database not configured'),{code:'DB_NOT_CONFIGURED'}));
   if(!initPromise)initPromise=(async()=>{
    await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_state (id integer PRIMARY KEY, owner_chat text, baseline jsonb, paired_at timestamptz)');
    await pool.query('INSERT INTO pudra_telegram_alert_state(id) VALUES(1) ON CONFLICT DO NOTHING');
@@ -102,7 +103,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
  const send=(chat,text)=>telegram('sendMessage',{chat_id:chat,text,link_preview_options:{is_disabled:true}});
  async function setup(){
   if(!enabled)return;
-  try{await init();await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message']});console.log('[Telegram] webhook registered')}
+  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message']});console.log('[Telegram] webhook registered')}
   catch(e){console.warn('[Telegram] setup failed',e?.code||'setup_error');setTimeout(setup,60000).unref()}
  }
  async function handle(req,res,url){
@@ -114,7 +115,22 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
    const message=JSON.parse(raw).message;
    if(!message||message.chat?.type!=='private'){reply(200);return true}
    const chat=String(message.chat.id),text=String(message.text||'').trim();
-   let s=await state();
+   let s;
+   try{s=await state()}catch(e){
+    // The database is not required for a private delivery-only test.
+    // Never reveal sales or other store data without a persistent authorized owner.
+    const validPair=same(text,'/start '+pair);
+    if(validPair&&(!temporaryTestChat||temporaryTestChat===chat))temporaryTestChat=chat;
+    if(temporaryTestChat===chat&&(validPair||text==='/test'||text==='/status')){
+     const key=String(message.message_id);
+     if(!temporaryTests.has(key)){
+      await send(chat,'✅ PUDRA CONTROL — тестовое уведомление.\n\nДоставка Telegram работает!\n🏪 Оргеев (пример)\n📦 Тестовый товар\nОстаток: 2 → 1 шт.\nСклад: 24 шт.\n\nЭто не реальная продажа. Мониторинг пока отключён: база данных недоступна.');
+      temporaryTests.add(key);
+     }
+    }
+    console.warn('[Telegram] delivery-only mode',e?.code||'db_error');
+    reply(200);return true;
+   }
    if(!s.owner_chat&&same(text,'/start '+pair)){
     const r=await pool.query('UPDATE pudra_telegram_alert_state SET owner_chat=$1, paired_at=now(), baseline=NULL WHERE id=1 AND owner_chat IS NULL RETURNING owner_chat',[chat]);
     if(r.rowCount){await send(chat,'✅ PUDRA CONTROL: телефон привязан. Начинаю наблюдение после первого полного снимка остатков. /status — состояние; /test — тест доставки.');reply(200);return true}

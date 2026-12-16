@@ -1484,7 +1484,7 @@ const stockApp = createStockApp({
 const controlExtras=createControlExtras({webRead:provectaWebRead,salesRows,docDepotId,docId});
 const controlSync=createControlSync({getArticles,getDepots,simpleArticle,simpleDepot,idOf,articleBarcodes,apiGet,asArray,getIndexedBarcodes,getAlternateIndexStatus,startBulkBarcodeSync,getBulkBarcodeStatus,getBulkBarcodeRecords});
 const shopCatalog=createShopCatalog({getArticles,simpleArticle,idOf,asArray,apiGet,getCachedStocks,getStockCacheState,enrichPhotos});
-const telegramAlerts=createTelegramAlerts({getSnapshot:()=>stockCache.telegramSnapshot,getDocuments,getLots,getArticle:id=>articleCache.byId.get(id),apiGet,asArray,publicBase:PUBLIC_BASE_URL||"https://pudra-provecta-mcp.onrender.com"});
+const telegramAlerts=createTelegramAlerts({getSnapshot:()=>stockCache.telegramSnapshot,getDocuments,getLots,getArticle:id=>articleCache.byId.get(id),getArticlesCached:()=>articleCache.items,apiGet,asArray,publicBase:PUBLIC_BASE_URL||"https://pudra-provecta-mcp.onrender.com"});
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 

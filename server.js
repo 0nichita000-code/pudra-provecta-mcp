@@ -11,6 +11,7 @@ import { z } from "zod";
 import { createStockApp } from "./stock_app.js";
 import { createControlSync } from "./control_sync.js";
 import { createProvectaWebRead } from "./provecta_web_read.js";
+import { createTelegramAlerts } from "./telegram_alerts.js";
 
 const MCP_PATH = "/mcp";
 const PORT = Number(process.env.PORT || 8080);
@@ -30,7 +31,7 @@ let authCache = { token: "", client: "", expiresAt: 0 };
 let articleCache = { at: 0, items: [], byId: new Map(), byBarcode: new Map() };
 let branchCache = { at: 0, items: [] };
 let depotCache = { at: 0, items: [] };
-let stockCache = { at: 0, byArticle: new Map(), ready: false, refreshing: false, readyDepots: new Set() };
+let stockCache = { at: 0, byArticle: new Map(), ready: false, refreshing: false, readyDepots: new Set(), telegramSnapshot: null };
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -847,6 +848,7 @@ async function refreshStockCache(force = false) {
     const depots = (await getDepots(false)).map(simpleDepot).filter(d => d.id && allowed.has(String(d.name||"").toUpperCase().trim()));
     if (!depots.length) throw Error("No PUDRA depots returned by Provecta");
     const errors = [];
+    const telegramTimes = new Map();
     // Fewer simultaneous heavy balance queries protect the upstream API.
     // Commit each depot as soon as it succeeds; another depot must not block it.
     for (let offset = 0; offset < depots.length; offset += 2) {
@@ -865,6 +867,7 @@ async function refreshStockCache(force = false) {
             if (id && Number.isFinite(q)) parsed.push({id,quantity:q});
           }
           if (!parsed.length) throw Error("No valid stock records");
+          telegramTimes.set(d.id,{start:started,end:Date.now()});
           for (const [id,xs] of stockCache.byArticle) {
             const kept = xs.filter(z=>z.id!==d.id);
             if (kept.length) stockCache.byArticle.set(id,kept);
@@ -887,6 +890,12 @@ async function refreshStockCache(force = false) {
     if (!errors.length && stockCache.ready) {
       stockCache.at=Date.now();
       stockCache.lastSuccessAt=stockCache.at;
+      if(process.env.PUDRA_TELEGRAM_TOKEN && telegramTimes.size===depots.length){
+        const locations=depots.map(d=>({id:d.id,name:String(d.name).toUpperCase().trim(),...telegramTimes.get(d.id),qty:Object.create(null)}));
+        const byDepot=new Map(locations.map(d=>[d.id,d]));
+        for(const [article,rows] of stockCache.byArticle)for(const row of rows){const loc=byDepot.get(row.id);if(loc)loc.qty[article]=row.quantity;}
+        stockCache.telegramSnapshot={at:stockCache.at,depots:locations};
+      }
       console.log("Stock cache verified:",stockCache.byArticle.size,"products in",depots.length,"depots");
     } else {
       console.error("Stock cache incomplete:",errors.join("; "));
@@ -1470,9 +1479,11 @@ const stockApp = createStockApp({
 const controlExtras=createControlExtras({webRead:provectaWebRead,salesRows,docDepotId,docId});
 const controlSync=createControlSync({getArticles,getDepots,simpleArticle,simpleDepot,idOf,articleBarcodes,apiGet,asArray,getIndexedBarcodes,getAlternateIndexStatus,startBulkBarcodeSync,getBulkBarcodeStatus,getBulkBarcodeRecords});
 const shopCatalog=createShopCatalog({getArticles,simpleArticle,idOf,asArray,apiGet,getCachedStocks,getStockCacheState,enrichPhotos});
+const telegramAlerts=createTelegramAlerts({getSnapshot:()=>stockCache.telegramSnapshot,getDocuments,getLots,getArticle:id=>articleCache.byId.get(id),apiGet,asArray,publicBase:PUBLIC_BASE_URL||"https://pudra-provecta-mcp.onrender.com"});
 const httpServer = createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
+  if (await telegramAlerts.handle(req,res,url)) return;
   if (await shopCatalog(req,res,url)) return;
   if (await controlExtras(req,res,url)) return;
   if (await controlSync(req,res,url)) return;
@@ -1659,6 +1670,7 @@ async function probeNarrowStockQuery() {
 
 httpServer.listen(PORT, "0.0.0.0", () => {
   console.log(`PUDRA Provecta MCP listening on :${PORT}${MCP_PATH}`);
+  telegramAlerts.start();
   Promise.all([getArticles(false), getDepots(false)])
     .then(() => {startBulkBarcodeSync();void probeNarrowStockQuery();return refreshStockCache(true);})
     .catch(e => console.error("Warm-up failed", e?.message || e));

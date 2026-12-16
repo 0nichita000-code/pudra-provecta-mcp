@@ -189,6 +189,11 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   try{
    const s=await state(),snap=getSnapshot();
    await requestedTest(s);
+   if(s.owner_chat){
+    const menuKey='business-menu-v1|'+s.owner_chat;
+    const claimed=await pool.query('INSERT INTO pudra_telegram_alert_events(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key',[menuKey]);
+    if(claimed.rowCount){try{await menu.home(s.owner_chat);console.log('[Telegram] business menu delivered')}catch{await pool.query('DELETE FROM pudra_telegram_alert_events WHERE event_key=$1',[menuKey]);}}
+   }
    if(!s.owner_chat||!snap||Date.now()-snap.at<60000)return;
    if(!s.baseline){if(snap.at<Date.parse(s.paired_at))return;await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);lastCheck=Date.now();lastError='';console.log('[Telegram] first baseline saved');return}
    const prev=s.baseline;

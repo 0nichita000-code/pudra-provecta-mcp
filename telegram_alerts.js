@@ -1,0 +1,173 @@
+import {createHmac,timingSafeEqual} from 'node:crypto';
+import pg from 'pg';
+const {Pool}=pg;
+const warehouse='DEPOZIT RISCANI';
+const retailNames=new Set(['PUDRA ORHEI','PUDRA GLODENI','PUDRA BALTI','PUDRA BALTI PINK']);
+const label=n=>({'PUDRA ORHEI':'Оргеев','PUDRA GLODENI':'Глодяны','PUDRA BALTI':'Бельцы MAFIA','PUDRA BALTI PINK':'Бельцы PINK','DEPOZIT RISCANI':'Центральный склад Рышканы'}[n]||n);
+const id=x=>typeof x==='string'?x:String(x?.Id??x?.id??'');
+const time=d=>Date.parse(d.ApprovedOn??d.approvedOn??'');
+const isRetail=d=>String(d.DocumentOperationType??d.documentOperationType).toLowerCase()==='outcomeregular'&&Number(d.DocumentActionType??d.documentActionType)===3;
+const dep=d=>id(d.CreditDepot??d.creditDepot??d.DebitDepot??d.debitDepot);
+const fmt=t=>new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Chisinau',dateStyle:'short',timeStyle:'medium'}).format(t);
+const same=(a,b)=>{const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||''));return x.length>0&&x.length===y.length&&timingSafeEqual(x,y)};
+const q=(d,a)=>Object.hasOwn(d.qty,a)?d.qty[a]:0;
+export function classify(before,after,available){
+ if(after<0)return '🔴 ПРОДАЖА В МИНУС';
+ if(after===0&&before>0)return '🟠 ПРОДАНА ПОСЛЕДНЯЯ ЕДИНИЦА';
+ if(after===1&&before>=2&&available>0)return '🟡 ОСТАЛАСЬ 1 ШТ. — ПОПОЛНИТЬ';
+ return null;
+}
+// Only call exact balances reconstructed when the two verified observations reconcile
+// with sales and no other documented movement or uncertain boundary exists.
+export function buildAlerts(previous,current,documents,lots){
+ const docs=new Map(documents.filter(d=>id(d)&&Number.isFinite(time(d))).map(d=>[id(d),d]));
+ const movements=new Map();
+ for(const l of lots){
+  const d=docs.get(id(l.Document??l.document??l.DocumentId)),a=id(l.Article??l.article??l.ArticleId);
+  const units=Math.abs(Number(l.Quantity??l.quantity));
+  if(!d||!a||!Number.isFinite(units)||!units)continue;
+  const sale=isRetail(d);
+  const locations=sale?[dep(d)]:[...new Set([id(d.CreditDepot),id(d.DebitDepot)].filter(Boolean))];
+  for(const location of locations){
+   const key=location+'|'+a;
+   if(!movements.has(key))movements.set(key,{location,a,docs:new Map()});
+   const group=movements.get(key).docs,di=id(d);
+   if(!group.has(di))group.set(di,{d,sale,units:0});
+   group.get(di).units+=units;
+  }
+ }
+ const warehouseNow=current.depots.find(d=>d.name===warehouse);
+ const output=[];
+ for(const {location,a,docs:rows} of movements.values()){
+  const now=current.depots.find(d=>d.id===location),old=previous.depots.find(d=>d.id===location);
+  if(!now||!old||!retailNames.has(now.name)||now.end<=old.end)continue;
+  const all=[...rows.values()].filter(r=>time(r.d)>old.start&&time(r.d)<=now.end).sort((x,y)=>time(x.d)-time(y.d)||id(x.d).localeCompare(id(y.d)));
+  const safe=all.filter(r=>time(r.d)>old.end&&time(r.d)<=now.start);
+  // A sale inside a query boundary is ambiguous. Do not manufacture an exact balance.
+  const exact=all.length===safe.length&&safe.every(r=>r.sale)&&safe.every((r,i)=>!i||time(r.d)!==time(safe[i-1].d))&&q(old,a)-safe.reduce((s,r)=>s+r.units,0)===q(now,a);
+  const available=warehouseNow?q(warehouseNow,a):0;
+  if(exact){
+   let before=q(old,a);
+   for(const r of safe){
+    const after=before-r.units,title=classify(before,after,available);
+    if(title)output.push({key:id(r.d)+'|'+a,article:a,location,doc:r.d,units:r.units,before,after,title,exact:true});
+    before=after;
+   }
+  }else{
+   // Report an observed low/negative current balance, not an invented sale-time balance.
+   const candidates=all.filter(r=>r.sale&&time(r.d)>old.end&&time(r.d)<=now.start);
+   const last=candidates.at(-1),observed=q(now,a);
+   const title=observed<0?'🔴 ОТРИЦАТЕЛЬНЫЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===0?'🟠 НУЛЕВОЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===1&&available>0?'🟡 ОСТАЛАСЬ 1 ШТ. — ПРОВЕРИТЬ ПОПОЛНЕНИЕ':null;
+   if(last&&title)output.push({key:id(last.d)+'|'+a,article:a,location,doc:last.d,units:last.units,after:observed,title,exact:false});
+  }
+ }
+ return output;
+}
+
+export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,apiGet,asArray,publicBase}){
+ const token=process.env.PUDRA_TELEGRAM_TOKEN||'',pair=process.env.PUDRA_TELEGRAM_PAIR_CODE||'';
+ const db=process.env.STOCK_DATABASE_URL||process.env.DATABASE_URL;
+ const enabled=!!(token&&pair&&db&&publicBase);
+ const secret=enabled?createHmac('sha256',token).update(pair).digest('hex'):'';
+ const pool=enabled?new Pool({connectionString:db,ssl:process.env.STOCK_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
+ if(pool)pool.on('error',()=>console.warn('[Telegram] database connection error'));
+ let initPromise,running=false,lastError='',lastCheck=0,employeeAt=0,employeeNames={};
+ try{employeeNames=JSON.parse(process.env.PUDRA_TELEGRAM_EMPLOYEES||'{}')}catch{}
+ function init(){
+  if(!initPromise)initPromise=(async()=>{
+   await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_state (id integer PRIMARY KEY, owner_chat text, baseline jsonb, paired_at timestamptz)');
+   await pool.query('INSERT INTO pudra_telegram_alert_state(id) VALUES(1) ON CONFLICT DO NOTHING');
+   await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_events (event_key text PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now())');
+  })().catch(e=>{initPromise=null;throw e});
+  return initPromise;
+ }
+ async function state(){await init();return (await pool.query('SELECT owner_chat,baseline,paired_at FROM pudra_telegram_alert_state WHERE id=1')).rows[0]}
+ async function telegram(method,data){
+  let r;
+  try{r=await fetch('https://api.telegram.org/bot'+token+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(15000)});}catch{throw Error('Telegram transport failure')}
+  if(!r.ok)throw Error('Telegram HTTP '+r.status);
+  const x=await r.json();if(!x.ok)throw Error('Telegram API failure');return x.result;
+ }
+ const send=(chat,text)=>telegram('sendMessage',{chat_id:chat,text,link_preview_options:{is_disabled:true}});
+ async function setup(){
+  if(!enabled)return;
+  try{await init();await telegram('setWebhook',{url:publicBase.replace(/\/$/,'')+'/telegram/pudra',secret_token:secret,allowed_updates:['message']});console.log('[Telegram] webhook registered')}
+  catch(e){console.warn('[Telegram] setup failed',e?.code||'setup_error');setTimeout(setup,60000).unref()}
+ }
+ async function handle(req,res,url){
+  if(url.pathname!=='/telegram/pudra')return false;
+  const reply=(status)=>{res.writeHead(status,{'cache-control':'no-store'}).end()};
+  if(!enabled||req.method!=='POST'||!same(req.headers['x-telegram-bot-api-secret-token'],secret)){reply(403);return true}
+  try{
+   let raw='';for await(const c of req){raw+=c;if(raw.length>65536){reply(413);return true}}
+   const message=JSON.parse(raw).message;
+   if(!message||message.chat?.type!=='private'){reply(200);return true}
+   const chat=String(message.chat.id),text=String(message.text||'').trim();
+   let s=await state();
+   if(!s.owner_chat&&same(text,'/start '+pair)){
+    const r=await pool.query('UPDATE pudra_telegram_alert_state SET owner_chat=$1, paired_at=now(), baseline=NULL WHERE id=1 AND owner_chat IS NULL RETURNING owner_chat',[chat]);
+    if(r.rowCount){await send(chat,'✅ PUDRA CONTROL: телефон привязан. Начинаю наблюдение после первого полного снимка остатков. /status — состояние; /test — тест доставки.');reply(200);return true}
+    s=await state();
+   }
+   if(s.owner_chat===chat){
+    if(text==='/test')await send(chat,'✅ Тест Telegram: доставка работает. Это не реальное событие продажи.');
+    else if(text==='/status'||text.startsWith('/start')){
+     const snap=getSnapshot();
+     await send(chat,'PUDRA CONTROL\nТелефон подключён.\nСнимок остатков: '+(snap?fmt(snap.at):'ещё нет полного снимка')+'\nПоследняя проверка: '+(lastCheck?fmt(lastCheck):'ещё не выполнена')+'\n'+(lastError?'Последняя проверка: временная ошибка, повторю автоматически.':s.baseline?'Мониторинг активирован.':'Ожидается первый снимок.'));
+    }
+   }
+   reply(200);
+  }catch(e){console.warn('[Telegram] webhook processing failed',e?.code||'error');reply(503)}
+  return true;
+ }
+ async function refreshEmployees(){
+  if(Date.now()-employeeAt<12*3600000)return;
+  employeeAt=Date.now();
+  try{
+   const rows=asArray(await apiGet('/v1/framework/owner/employee/select'));
+   for(const r of rows){const name=r.Name??r.name??r.FullName??r.fullName;if(id(r)&&name)employeeNames[id(r)]=String(name)}
+  }catch{console.warn('[Telegram] employee directory not available')}
+ }
+ function format(alert,snap){
+  const d=alert.doc,a=getArticle(alert.article)||{},e=d.Employee??d.employee,employee=e?.Name??e?.name??employeeNames[id(e)];
+  const here=snap.depots.find(x=>x.id===alert.location);
+  const lines=[alert.title,'',fmt(time(d))+' (Молдова)','🏪 '+label(here.name),'👤 Кассир: '+(employee||('имя не получено; ID '+(id(e)||'не указан'))),'📦 '+(a.Name??a.name??alert.article),'Штрихкод: '+(a.Barcode??a.barcode??'нет данных'),'Чек: '+(d.Code??d.code??id(d)),'Продано: '+alert.units+' шт.',alert.exact?'Остаток: '+alert.before+' → '+alert.after+' шт.':'Текущий остаток: '+alert.after+' шт. (исторический остаток не подтверждён)','', 'Остатки по сети (на момент проверки):'];
+  for(const x of snap.depots)lines.push(label(x.name)+' — '+q(x,alert.article)+' шт.');
+  lines.push('','Снимок: '+fmt(snap.at));
+  if(!alert.exact)lines.push('⚠️ Возможны другие движения товара между снимками.');
+  return lines.join('\n').slice(0,3900);
+ }
+ async function tick(){
+  if(!enabled||running)return;running=true;
+  try{
+   const s=await state(),snap=getSnapshot();
+   if(!s.owner_chat||!snap||Date.now()-snap.at<60000)return;
+   if(!s.baseline){if(snap.at<Date.parse(s.paired_at))return;await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);return}
+   const prev=s.baseline;
+   if(snap.at<=prev.at)return;
+   const from=Math.min(...prev.depots.map(d=>d.start)),to=Math.max(...snap.depots.map(d=>d.end));
+   // Retain a baseline after an API failure; never advance it on a failed read.
+   const documents=await getDocuments(new Date(from).toISOString(),new Date(to).toISOString());
+   const relevant=documents.filter(d=>time(d)>from&&time(d)<=to);
+   const retail=relevant.filter(d=>isRetail(d)&&snap.depots.some(x=>x.id===dep(d)&&retailNames.has(x.name)));
+   if(retail.length){
+    const lots=await getLots(new Date(from).toISOString(),new Date(to).toISOString());
+    const withLots=new Set(lots.map(l=>id(l.Document??l.document??l.DocumentId)));
+    if(retail.some(d=>!withLots.has(id(d))))throw Error('Incomplete sales lines');
+    const alerts=buildAlerts(prev,snap,relevant,lots);
+    if(alerts.length&&Date.now()-employeeAt>=12*3600000)await refreshEmployees();
+    for(const a of alerts){
+     const claimed=await pool.query('INSERT INTO pudra_telegram_alert_events(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key',[a.key]);
+     if(!claimed.rowCount)continue;
+     try{await send(s.owner_chat,format(a,snap))}
+     catch(e){await pool.query('DELETE FROM pudra_telegram_alert_events WHERE event_key=$1',[a.key]);throw e}
+    }
+   }
+   await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);
+   lastCheck=Date.now();lastError='';
+  }catch(e){lastError='check_failed';console.warn('[Telegram] monitor check failed',e?.status||e?.code||'error')}
+  finally{running=false}
+ }
+ function start(){if(!enabled)return;void setup();setInterval(tick,60000).unref()}
+ return {handle,start};
+}

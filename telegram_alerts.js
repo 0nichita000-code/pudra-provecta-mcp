@@ -12,6 +12,21 @@ const dep=d=>id(d.CreditDepot??d.creditDepot??d.DebitDepot??d.debitDepot);
 const fmt=t=>new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Chisinau',dateStyle:'short',timeStyle:'medium'}).format(t);
 const same=(a,b)=>{const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||''));return x.length>0&&x.length===y.length&&timingSafeEqual(x,y)};
 const q=(d,a)=>Object.hasOwn(d.qty,a)?d.qty[a]:0;
+const numeric=v=>v===null||v===undefined||String(v).trim()===''?null:Number.isFinite(Number(v))?Number(v):null;
+const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v)+' MDL';
+function priceLines(alert,a){
+ const prices=alert.prices||[];
+ const list=numeric(a.Price??a.price);
+ const lines=[];
+ if(list!==null)lines.push('🏷 Розничная цена: '+money(list));
+ if(prices.length&&prices.every(p=>p.unit!==null)){
+  const distinct=[...new Set(prices.map(p=>p.unit))];
+  lines.push('Цена по чеку: '+(distinct.length===1?money(distinct[0])+' / шт.':distinct.map(money).join(' / ')+' (разные цены)'));
+ }
+ if(prices.length&&prices.every(p=>p.sum!==null))lines.push('Сумма за товар по чеку: '+money(prices.reduce((n,p)=>n+p.sum,0)));
+ if(!lines.length)lines.push('Цена: нет данных в Provecta');
+ return lines;
+}
 export function classify(before,after,available){
  if(after<0)return '🔴 ПРОДАЖА В МИНУС';
  if(after===0&&before>0)return '🟠 ПРОДАНА ПОСЛЕДНЯЯ ЕДИНИЦА';
@@ -33,8 +48,9 @@ export function buildAlerts(previous,current,documents,lots){
    const key=location+'|'+a;
    if(!movements.has(key))movements.set(key,{location,a,docs:new Map()});
    const group=movements.get(key).docs,di=id(d);
-   if(!group.has(di))group.set(di,{d,sale,units:0});
+   if(!group.has(di))group.set(di,{d,sale,units:0,prices:[]});
    group.get(di).units+=units;
+   if(sale)group.get(di).prices.push({unit:numeric(l.DebitPrice??l.debitPrice),sum:numeric(l.DebitSum??l.debitSum)});
   }
  }
  const warehouseNow=current.depots.find(d=>d.name===warehouse);
@@ -62,7 +78,7 @@ export function buildAlerts(previous,current,documents,lots){
    let before=q(old,a);
    for(const r of candidates[0]){
     const after=before-r.units,title=classify(before,after,available);
-    if(title)output.push({key:id(r.d)+'|'+a,article:a,location,doc:r.d,units:r.units,before,after,title,exact:true});
+    if(title)output.push({key:id(r.d)+'|'+a,article:a,location,doc:r.d,units:r.units,prices:r.prices,before,after,title,exact:true});
     before=after;
    }
   }else{
@@ -70,7 +86,7 @@ export function buildAlerts(previous,current,documents,lots){
    const candidates=all.filter(r=>r.sale&&time(r.d)<=now.start);
    const last=candidates.at(-1),observed=q(now,a);
    const title=observed<0?'🔴 ОТРИЦАТЕЛЬНЫЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===0?'🟠 НУЛЕВОЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===1&&available>0?'🟡 ОСТАЛАСЬ 1 ШТ. — ПРОВЕРИТЬ ПОПОЛНЕНИЕ':null;
-   if(last&&title)output.push({key:id(last.d)+'|'+a,article:a,location,doc:last.d,units:last.units,after:observed,title,exact:false});
+   if(last&&title)output.push({key:id(last.d)+'|'+a,article:a,location,doc:last.d,units:last.units,prices:last.prices,after:observed,title,exact:false});
   }
  }
  return output;
@@ -169,7 +185,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
  function format(alert,snap){
   const d=alert.doc,a=getArticle(alert.article)||{},e=d.Employee??d.employee,employee=e?.Name??e?.name??employeeNames[id(e)];
   const here=snap.depots.find(x=>x.id===alert.location);
-  const lines=[alert.title,'',fmt(time(d))+' (Молдова)','🏪 '+label(here.name),'👤 Кассир: '+(employee||('имя не получено; ID '+(id(e)||'не указан'))),'📦 '+(a.Name??a.name??alert.article),'Штрихкод: '+(a.Barcode??a.barcode??'нет данных'),'Чек: '+(d.Code??d.code??id(d)),'Продано: '+alert.units+' шт.',alert.exact?'Остаток: '+alert.before+' → '+alert.after+' шт.':'Текущий остаток: '+alert.after+' шт. (исторический остаток не подтверждён)','', 'Остатки по сети (на момент проверки):'];
+  const lines=[alert.title,'',fmt(time(d))+' (Молдова)','🏪 '+label(here.name),'👤 Кассир: '+(employee||('имя не получено; ID '+(id(e)||'не указан'))),'📦 '+(a.Name??a.name??alert.article),'Штрихкод: '+(a.Barcode??a.barcode??'нет данных'),'Чек: '+(d.Code??d.code??id(d)),'Продано: '+alert.units+' шт.',...priceLines(alert,a),alert.exact?'Остаток: '+alert.before+' → '+alert.after+' шт.':'Текущий остаток: '+alert.after+' шт. (исторический остаток не подтверждён)','', 'Остатки по сети (на момент проверки):'];
   for(const x of snap.depots)lines.push(label(x.name)+' — '+q(x,alert.article)+' шт.');
   lines.push('','Снимок: '+fmt(snap.at));
   if(!alert.exact)lines.push('⚠️ Возможны другие движения товара между снимками.');
@@ -181,7 +197,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   const key='manual-test|'+request;
   const claimed=await pool.query('INSERT INTO pudra_telegram_alert_events(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key',[key]);
   if(!claimed.rowCount)return;
-  try{await send(s.owner_chat,'🧪 ТЕСТОВОЕ УВЕДОМЛЕНИЕ PUDRA CONTROL\n\n🟡 Осталась 1 шт. — пополнить запас\n🏪 PUDRA ORHEI (пример)\n👤 Продавец: тест\n📦 Тестовый товар\nПродано: 1 шт.\nОстаток: 2 → 1 шт.\n\nЦентральный склад — 24 шт.\nОргеев — 1 шт.\nГлодяны — 5 шт.\nБельцы MAFIA — 2 шт.\nБельцы PINK — 3 шт.\n\nЭто тест, не реальная продажа.');console.log('[Telegram] requested test sent')}
+  try{await send(s.owner_chat,'🧪 ТЕСТОВОЕ УВЕДОМЛЕНИЕ PUDRA CONTROL\n\n🟡 Осталась 1 шт. — пополнить запас\n🏪 PUDRA ORHEI (пример)\n👤 Продавец: тест\n📦 Тестовый товар\nПродано: 1 шт.\n🏷 Розничная цена: 100,00 MDL\nЦена по чеку: 95,00 MDL / шт.\nСумма за товар по чеку: 95,00 MDL\nОстаток: 2 → 1 шт.\n\nЦентральный склад — 24 шт.\nОргеев — 1 шт.\nГлодяны — 5 шт.\nБельцы MAFIA — 2 шт.\nБельцы PINK — 3 шт.\n\nЭто тест, не реальная продажа.');console.log('[Telegram] requested test sent')}
   catch(e){await pool.query('DELETE FROM pudra_telegram_alert_events WHERE event_key=$1',[key]);throw e}
  }
  async function tick(){

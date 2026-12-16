@@ -43,19 +43,30 @@ export function buildAlerts(previous,current,documents,lots){
   if(!now||!old||!retailNames.has(now.name)||now.end<=old.end)continue;
   const all=[...rows.values()].filter(r=>time(r.d)>old.start&&time(r.d)<=now.end).sort((x,y)=>time(x.d)-time(y.d)||id(x.d).localeCompare(id(y.d)));
   const safe=all.filter(r=>time(r.d)>old.end&&time(r.d)<=now.start);
-  // A sale inside a query boundary is ambiguous. Do not manufacture an exact balance.
-  const exact=all.length===safe.length&&safe.every(r=>r.sale)&&safe.every((r,i)=>!i||time(r.d)!==time(safe[i-1].d))&&q(old,a)-safe.reduce((s,r)=>s+r.units,0)===q(now,a);
+  // Determine which boundary events could have been included in either snapshot.
+  // Accept reconstructed history only if a unique sequence matches the observed delta.
+  const head=all.filter(r=>time(r.d)<=old.end).length;
+  const tail=all.filter(r=>time(r.d)<=now.start).length;
+  const candidates=[];
+  if(all.every(r=>r.sale)&&all.every((r,i)=>!i||time(r.d)!==time(all[i-1].d))){
+   for(let i=0;i<=head;i++)for(let j=tail;j<=all.length;j++){
+    if(j<i)continue;
+    const seq=all.slice(i,j);
+    if(q(old,a)-seq.reduce((s,r)=>s+r.units,0)===q(now,a))candidates.push(seq);
+   }
+  }
+  const exact=candidates.length===1;
   const available=warehouseNow?q(warehouseNow,a):0;
   if(exact){
    let before=q(old,a);
-   for(const r of safe){
+   for(const r of candidates[0]){
     const after=before-r.units,title=classify(before,after,available);
     if(title)output.push({key:id(r.d)+'|'+a,article:a,location,doc:r.d,units:r.units,before,after,title,exact:true});
     before=after;
    }
   }else{
    // Report an observed low/negative current balance, not an invented sale-time balance.
-   const candidates=all.filter(r=>r.sale&&time(r.d)>old.end&&time(r.d)<=now.start);
+   const candidates=all.filter(r=>r.sale&&time(r.d)<=now.start);
    const last=candidates.at(-1),observed=q(now,a);
    const title=observed<0?'🔴 ОТРИЦАТЕЛЬНЫЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===0?'🟠 НУЛЕВОЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===1&&available>0?'🟡 ОСТАЛАСЬ 1 ШТ. — ПРОВЕРИТЬ ПОПОЛНЕНИЕ':null;
    if(last&&title)output.push({key:id(last.d)+'|'+a,article:a,location,doc:last.d,units:last.units,after:observed,title,exact:false});
@@ -91,7 +102,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
  const send=(chat,text)=>telegram('sendMessage',{chat_id:chat,text,link_preview_options:{is_disabled:true}});
  async function setup(){
   if(!enabled)return;
-  try{await init();await telegram('setWebhook',{url:publicBase.replace(/\/$/,'')+'/telegram/pudra',secret_token:secret,allowed_updates:['message']});console.log('[Telegram] webhook registered')}
+  try{await init();await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message']});console.log('[Telegram] webhook registered')}
   catch(e){console.warn('[Telegram] setup failed',e?.code||'setup_error');setTimeout(setup,60000).unref()}
  }
  async function handle(req,res,url){
@@ -154,7 +165,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
     const lots=await getLots(new Date(from).toISOString(),new Date(to).toISOString());
     const withLots=new Set(lots.map(l=>id(l.Document??l.document??l.DocumentId)));
     if(retail.some(d=>!withLots.has(id(d))))throw Error('Incomplete sales lines');
-    const alerts=buildAlerts(prev,snap,relevant,lots);
+    const alerts=buildAlerts(prev,snap,relevant,lots).filter(a=>time(a.doc)>Date.parse(s.paired_at));
     if(alerts.length&&Date.now()-employeeAt>=12*3600000)await refreshEmployees();
     for(const a of alerts){
      const claimed=await pool.query('INSERT INTO pudra_telegram_alert_events(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key',[a.key]);

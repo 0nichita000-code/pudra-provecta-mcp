@@ -148,10 +148,20 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   if(!alert.exact)lines.push('⚠️ Возможны другие движения товара между снимками.');
   return lines.join('\n').slice(0,3900);
  }
+ async function requestedTest(s){
+  const request=process.env.PUDRA_TELEGRAM_TEST_REQUEST||'';
+  if(!request||!s.owner_chat)return;
+  const key='manual-test|'+request;
+  const claimed=await pool.query('INSERT INTO pudra_telegram_alert_events(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key',[key]);
+  if(!claimed.rowCount)return;
+  try{await send(s.owner_chat,'🧪 ТЕСТОВОЕ УВЕДОМЛЕНИЕ PUDRA CONTROL\n\n🟡 Осталась 1 шт. — пополнить запас\n🏪 PUDRA ORHEI (пример)\n👤 Продавец: тест\n📦 Тестовый товар\nПродано: 1 шт.\nОстаток: 2 → 1 шт.\n\nЦентральный склад — 24 шт.\nОргеев — 1 шт.\nГлодяны — 5 шт.\nБельцы MAFIA — 2 шт.\nБельцы PINK — 3 шт.\n\nЭто тест, не реальная продажа.');console.log('[Telegram] requested test sent')}
+  catch(e){await pool.query('DELETE FROM pudra_telegram_alert_events WHERE event_key=$1',[key]);throw e}
+ }
  async function tick(){
   if(!enabled||running)return;running=true;
   try{
    const s=await state(),snap=getSnapshot();
+   await requestedTest(s);
    if(!s.owner_chat||!snap||Date.now()-snap.at<60000)return;
    if(!s.baseline){if(snap.at<Date.parse(s.paired_at))return;await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);return}
    const prev=s.baseline;
@@ -179,6 +189,6 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   }catch(e){lastError='check_failed';console.warn('[Telegram] monitor check failed',e?.status||e?.code||'error')}
   finally{running=false}
  }
- function start(){if(!enabled)return;void setup();setInterval(tick,60000).unref()}
+ function start(){if(!enabled)return;void setup();void tick();setInterval(tick,60000).unref()}
  return {handle,start};
 }

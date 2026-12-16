@@ -99,6 +99,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
  const secret=enabled?createHmac('sha256',token).update(pair).digest('hex'):'';
  const pool=enabled&&db?new Pool({connectionString:db,ssl:process.env.PUDRA_TELEGRAM_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
  if(pool)pool.on('error',()=>console.warn('[Telegram] database connection error'));
+ let monitorWork=null;
  let initPromise,running=false,lastError='',lastCheck=0,employeeAt=0,employeeNames={},temporaryTestChat='',temporaryTests=new Set();
  try{employeeNames=JSON.parse(process.env.PUDRA_TELEGRAM_EMPLOYEES||'{}')}catch{}
  function init(){
@@ -121,10 +122,16 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   const x=await r.json();if(!x.ok)throw Error('Telegram API failure');return x.result;
  }
  const send=(chat,text,reply_markup)=>telegram('sendMessage',{chat_id:chat,text:String(text).slice(0,4096),link_preview_options:{is_disabled:true},...(reply_markup?{reply_markup}:{})});
- const menu=createBusinessMenu({send,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName:e=>e?.Name??e?.name??employeeNames[id(e)],pool});
+ async function sendDocument(chat,filename,buffer,caption){
+  const form=new FormData();form.append('chat_id',chat);form.append('caption',caption.slice(0,1024));form.append('document',new Blob([buffer],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),filename);
+  const r=await fetch('https://api.telegram.org/bot'+token+'/sendDocument',{method:'POST',body:form,signal:AbortSignal.timeout(60000)});
+  if(!r.ok)throw Error('Telegram document delivery failed: '+r.status);
+  const result=await r.json();if(!result.ok)throw Error('Telegram document delivery failed');return result.result;
+ }
+ const menu=createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName:e=>e?.Name??e?.name??employeeNames[id(e)],pool});
  async function setup(){
   if(!enabled)return;
-  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message','callback_query']});console.log('[Telegram] webhook registered');await telegram('setMyCommands',{commands:[{command:'menu',description:'Главное меню'},{command:'status',description:'Статус Provecta и уведомлений'},{command:'test',description:'Пробное уведомление'},{command:'stock',description:'Поиск товара'}]});}
+  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message','callback_query']});console.log('[Telegram] webhook registered');await telegram('setMyCommands',{commands:[{command:'menu',description:'Главное меню'},{command:'status',description:'Статус Provecta и уведомлений'},{command:'test',description:'Пробное уведомление'},{command:'stock',description:'Поиск товара'},{command:'report',description:'Дневной Excel по магазину'},{command:'hide',description:'Скрыть клавиатуру'}]});}
   catch(e){console.warn('[Telegram] setup failed',e?.code||'setup_error');setTimeout(setup,60000).unref()}
  }
  async function handle(req,res,url){
@@ -203,7 +210,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
  async function tick(){
   if(!enabled||running)return;running=true;
   try{
-   const s=await state(),snap=getSnapshot();
+   const s=await state(),snap=monitorWork?.snap||getSnapshot();
    await requestedTest(s);
    if(s.owner_chat){
     const menuKey='business-menu-v1|'+s.owner_chat;
@@ -216,13 +223,14 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
    if(snap.at<=prev.at)return;
    const from=Math.min(...prev.depots.map(d=>d.start)),to=Math.max(...snap.depots.map(d=>d.end));
    // Retain a baseline after an API failure; never advance it on a failed read.
-   const documents=await getDocuments(new Date(from).toISOString(),new Date(to).toISOString());
+   if(!monitorWork||monitorWork.prevAt!==prev.at||monitorWork.snap.at!==snap.at)monitorWork={prevAt:prev.at,snap,documents:null,lots:null};
+   const documents=monitorWork.documents??(monitorWork.documents=await getDocuments(new Date(from).toISOString(),new Date(to).toISOString()));
    const relevant=documents.filter(d=>time(d)>from&&time(d)<=to);
    const retail=relevant.filter(d=>isRetail(d)&&snap.depots.some(x=>x.id===dep(d)&&retailNames.has(x.name)));
    if(retail.length){
-    const lots=await getLots(new Date(from).toISOString(),new Date(to).toISOString());
-    const withLots=new Set(lots.map(l=>id(l.Document??l.document??l.DocumentId)));
-    if(retail.some(d=>!withLots.has(id(d))))throw Error('Incomplete sales lines');
+    const lots=monitorWork.lots??(monitorWork.lots=await getLots(new Date(from).toISOString(),new Date(to).toISOString()));
+    const withLots=new Set(lots.map(l=>id(l.Document??l.document??l.DocumentId??l.documentId)));
+    if(retail.some(d=>!withLots.has(id(d)))){monitorWork.documents=null;monitorWork.lots=null;console.warn('[Telegram] incomplete receipt lines',retail.filter(d=>!withLots.has(id(d))).length,'of',retail.length);throw Error('Incomplete sales lines')}
     const alerts=buildAlerts(prev,snap,relevant,lots).filter(a=>time(a.doc)>Date.parse(s.paired_at));
     if(alerts.length&&Date.now()-employeeAt>=12*3600000)await refreshEmployees();
     const flags=new Map((await pool.query('SELECT kind,enabled FROM pudra_telegram_alert_preferences')).rows.map(x=>[x.kind,x.enabled]));
@@ -238,7 +246,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
     }
    }
    await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);
-   lastCheck=Date.now();lastError='';
+   monitorWork=null;lastCheck=Date.now();lastError='';console.log('[Telegram] monitoring check completed');
   }catch(e){lastError='check_failed';console.warn('[Telegram] monitor check failed',e?.status||e?.code||'error')}
   finally{running=false}
  }

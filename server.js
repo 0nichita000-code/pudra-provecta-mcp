@@ -31,7 +31,7 @@ let authCache = { token: "", client: "", expiresAt: 0 };
 let articleCache = { at: 0, items: [], byId: new Map(), byBarcode: new Map() };
 let branchCache = { at: 0, items: [] };
 let depotCache = { at: 0, items: [] };
-let stockCache = { at: 0, byArticle: new Map(), ready: false, refreshing: false, readyDepots: new Set(), telegramSnapshot: null };
+let stockCache = { at: 0, byArticle: new Map(), ready: false, refreshing: false, readyDepots: new Set(), telegramSnapshot: null, telegramTimes: new Map() };
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -848,11 +848,15 @@ async function refreshStockCache(force = false) {
     const depots = (await getDepots(false)).map(simpleDepot).filter(d => d.id && allowed.has(String(d.name||"").toUpperCase().trim()));
     if (!depots.length) throw Error("No PUDRA depots returned by Provecta");
     const errors = [];
-    const telegramTimes = new Map();
+    const telegramEnabled = !!process.env.PUDRA_TELEGRAM_DATABASE_URL;
+    const telegramTimes = telegramEnabled ? stockCache.telegramTimes : new Map();
+    // Keep successful depot reads across retry rounds rather than repeatedly
+    // consuming the limited API quota on already verified depots.
+    const pending = telegramEnabled ? depots.filter(d=>!telegramTimes.has(d.id)) : depots;
     // Fewer simultaneous heavy balance queries protect the upstream API.
     // Commit each depot as soon as it succeeds; another depot must not block it.
-    for (let offset = 0; offset < depots.length; offset += 2) {
-      const batch = depots.slice(offset, offset + 2);
+    for (let offset = 0; offset < pending.length; offset += 2) {
+      const batch = pending.slice(offset, offset + 2);
       await Promise.all(batch.map(async d => {
         const started = Date.now();
         try {
@@ -895,6 +899,7 @@ async function refreshStockCache(force = false) {
         const byDepot=new Map(locations.map(d=>[d.id,d]));
         for(const [article,rows] of stockCache.byArticle)for(const row of rows){const loc=byDepot.get(row.id);if(loc)loc.qty[article]=row.quantity;}
         stockCache.telegramSnapshot={at:stockCache.at,depots:locations};
+        if(telegramEnabled)stockCache.telegramTimes=new Map();
       }
       console.log("Stock cache verified:",stockCache.byArticle.size,"products in",depots.length,"depots");
     } else {

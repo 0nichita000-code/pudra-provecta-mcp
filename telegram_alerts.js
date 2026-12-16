@@ -1,5 +1,6 @@
 import {createHmac,timingSafeEqual} from 'node:crypto';
 import pg from 'pg';
+import {createBusinessMenu,mainKeyboard} from './telegram_menu.js';
 const {Pool}=pg;
 const warehouse='DEPOZIT RISCANI';
 const retailNames=new Set(['PUDRA ORHEI','PUDRA GLODENI','PUDRA BALTI','PUDRA BALTI PINK']);
@@ -75,7 +76,7 @@ export function buildAlerts(previous,current,documents,lots){
  return output;
 }
 
-export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,apiGet,asArray,publicBase}){
+export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,getArticlesCached,apiGet,asArray,publicBase}){
  const token=process.env.PUDRA_TELEGRAM_TOKEN||'',pair=process.env.PUDRA_TELEGRAM_PAIR_CODE||'';
  const db=process.env.PUDRA_TELEGRAM_DATABASE_URL||'';
  const enabled=!!(token&&pair&&publicBase);
@@ -90,6 +91,9 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
    await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_state (id integer PRIMARY KEY, owner_chat text, baseline jsonb, paired_at timestamptz)');
    await pool.query('INSERT INTO pudra_telegram_alert_state(id) VALUES(1) ON CONFLICT DO NOTHING');
    await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_events (event_key text PRIMARY KEY, created_at timestamptz NOT NULL DEFAULT now())');
+   await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_history (event_key text PRIMARY KEY, body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())');
+   await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_preferences (kind text PRIMARY KEY, enabled boolean NOT NULL)');
+   await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_plans (month text NOT NULL, store text NOT NULL, target numeric NOT NULL, PRIMARY KEY(month,store))');
   })().catch(e=>{initPromise=null;throw e});
   return initPromise;
  }
@@ -100,10 +104,11 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   if(!r.ok)throw Error('Telegram HTTP '+r.status);
   const x=await r.json();if(!x.ok)throw Error('Telegram API failure');return x.result;
  }
- const send=(chat,text)=>telegram('sendMessage',{chat_id:chat,text,link_preview_options:{is_disabled:true}});
+ const send=(chat,text,reply_markup)=>telegram('sendMessage',{chat_id:chat,text:String(text).slice(0,4096),link_preview_options:{is_disabled:true},...(reply_markup?{reply_markup}:{})});
+ const menu=createBusinessMenu({send,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName:e=>e?.Name??e?.name??employeeNames[id(e)],pool});
  async function setup(){
   if(!enabled)return;
-  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message']});console.log('[Telegram] webhook registered')}
+  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message','callback_query']});console.log('[Telegram] webhook registered');await telegram('setMyCommands',{commands:[{command:'menu',description:'Главное меню'},{command:'status',description:'Статус Provecta и уведомлений'},{command:'test',description:'Пробное уведомление'},{command:'stock',description:'Поиск товара'}]});}
   catch(e){console.warn('[Telegram] setup failed',e?.code||'setup_error');setTimeout(setup,60000).unref()}
  }
  async function handle(req,res,url){
@@ -112,9 +117,10 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   if(!enabled||req.method!=='POST'||!same(req.headers['x-telegram-bot-api-secret-token'],secret)){reply(403);return true}
   try{
    let raw='';for await(const c of req){raw+=c;if(raw.length>65536){reply(413);return true}}
-   const message=JSON.parse(raw).message;
+   const update=JSON.parse(raw),callback=update.callback_query,message=callback?.message??update.message;
    if(!message||message.chat?.type!=='private'){reply(200);return true}
-   const chat=String(message.chat.id),text=String(message.text||'').trim();
+   const chat=String(message.chat.id),text=String(callback?.data??message.text??'').trim();
+   if(callback){try{await telegram('answerCallbackQuery',{callback_query_id:callback.id})}catch{}}
    let s;
    try{s=await state()}catch(e){
     // The database is not required for a private delivery-only test.
@@ -133,14 +139,19 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
    }
    if(!s.owner_chat&&same(text,'/start '+pair)){
     const r=await pool.query('UPDATE pudra_telegram_alert_state SET owner_chat=$1, paired_at=now(), baseline=NULL WHERE id=1 AND owner_chat IS NULL RETURNING owner_chat',[chat]);
-    if(r.rowCount){await send(chat,'✅ PUDRA CONTROL: телефон привязан. Начинаю наблюдение после первого полного снимка остатков. /status — состояние; /test — тест доставки.');reply(200);return true}
+    if(r.rowCount){await send(chat,'✅ Телефон привязан. Наблюдение начнётся после полного снимка остатков.',mainKeyboard);await menu.home(chat);reply(200);return true}
     s=await state();
    }
    if(s.owner_chat===chat){
-    if(text==='/test')await send(chat,'✅ Тест Telegram: доставка работает. Это не реальное событие продажи.');
-    else if(text==='/status'||text.startsWith('/start')){
+    if(text==='/test'||text==='test')await send(chat,'✅ Тест Telegram: доставка работает. Это не реальное событие продажи.');
+    else if(text.startsWith('/start')){await menu.home(chat);}
+    else if(text==='/status'||text==='status'){
      const snap=getSnapshot();
      await send(chat,'PUDRA CONTROL\nТелефон подключён.\nСнимок остатков: '+(snap?fmt(snap.at):'ещё нет полного снимка')+'\nПоследняя проверка: '+(lastCheck?fmt(lastCheck):'ещё не выполнена')+'\n'+(lastError?'Последняя проверка: временная ошибка, повторю автоматически.':s.baseline?'Мониторинг активирован.':'Ожидается первый снимок.'));
+    }else{
+     // Acknowledge the webhook before slower Provecta reads; Telegram will not
+     // retry an accepted menu command solely because the upstream is slow.
+     reply(200);void menu.handle(chat,text,!!callback).then(handled=>{if(!handled)return menu.home(chat)}).catch(()=>console.warn('[Telegram menu] send failed'));return true;
     }
    }
    reply(200);
@@ -179,7 +190,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
    const s=await state(),snap=getSnapshot();
    await requestedTest(s);
    if(!s.owner_chat||!snap||Date.now()-snap.at<60000)return;
-   if(!s.baseline){if(snap.at<Date.parse(s.paired_at))return;await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);return}
+   if(!s.baseline){if(snap.at<Date.parse(s.paired_at))return;await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);lastCheck=Date.now();lastError='';console.log('[Telegram] first baseline saved');return}
    const prev=s.baseline;
    if(snap.at<=prev.at)return;
    const from=Math.min(...prev.depots.map(d=>d.start)),to=Math.max(...snap.depots.map(d=>d.end));
@@ -193,11 +204,16 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
     if(retail.some(d=>!withLots.has(id(d))))throw Error('Incomplete sales lines');
     const alerts=buildAlerts(prev,snap,relevant,lots).filter(a=>time(a.doc)>Date.parse(s.paired_at));
     if(alerts.length&&Date.now()-employeeAt>=12*3600000)await refreshEmployees();
+    const flags=new Map((await pool.query('SELECT kind,enabled FROM pudra_telegram_alert_preferences')).rows.map(x=>[x.kind,x.enabled]));
     for(const a of alerts){
+     const kind=a.after<0?'negative':a.after===0?'zero':'one';
+     if(flags.get(kind)===false)continue;
      const claimed=await pool.query('INSERT INTO pudra_telegram_alert_events(event_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING event_key',[a.key]);
      if(!claimed.rowCount)continue;
-     try{await send(s.owner_chat,format(a,snap))}
+     const body=format(a,snap);
+     try{await send(s.owner_chat,body,{inline_keyboard:[[{text:'📦 Остатки товара',callback_data:'product:'+a.article}],[{text:'🏠 Главное меню',callback_data:'home'}]]})}
      catch(e){await pool.query('DELETE FROM pudra_telegram_alert_events WHERE event_key=$1',[a.key]);throw e}
+     try{await pool.query('INSERT INTO pudra_telegram_alert_history(event_key,body) VALUES($1,$2) ON CONFLICT DO NOTHING',[a.key,body])}catch{console.warn('[Telegram] alert history write failed')}
     }
    }
    await pool.query('UPDATE pudra_telegram_alert_state SET baseline=$1::jsonb WHERE id=1',[JSON.stringify(snap)]);

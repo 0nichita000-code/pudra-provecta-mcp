@@ -106,7 +106,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
  const secret=enabled?createHmac('sha256',token).update(pair).digest('hex'):'';
  const pool=enabled&&db?new Pool({connectionString:db,ssl:process.env.PUDRA_TELEGRAM_DB_SSL==='false'?false:{rejectUnauthorized:false},max:2,connectionTimeoutMillis:10000}):null;
  if(pool)pool.on('error',()=>console.warn('[Telegram] database connection error'));
- let monitorWork=null;
+ let monitorWork=null, savedSnapshot=null,savedCatalog=[],savedCodes=new Map(),savedCatalogAt=0,savedSnapshotAt=0,lookupLoaded=false,lookupLoadPromise=null;
  let initPromise,running=false,lastError='',lastCheck=0,employeeAt=0,employeeNames={},temporaryTestChat='',temporaryTests=new Set();
  try{employeeNames=JSON.parse(process.env.PUDRA_TELEGRAM_EMPLOYEES||'{}')}catch{}
  function init(){
@@ -118,10 +118,17 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
    await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_history (event_key text PRIMARY KEY, body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())');
    await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_alert_preferences (kind text PRIMARY KEY, enabled boolean NOT NULL)');
    await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_plans (month text NOT NULL, store text NOT NULL, target numeric NOT NULL, PRIMARY KEY(month,store))');
+   await pool.query('CREATE TABLE IF NOT EXISTS pudra_telegram_lookup_cache (id integer PRIMARY KEY, snapshot jsonb, catalog jsonb, catalog_at bigint)');
+   await pool.query('INSERT INTO pudra_telegram_lookup_cache(id) VALUES(1) ON CONFLICT DO NOTHING');
   })().catch(e=>{initPromise=null;throw e});
   return initPromise;
  }
- async function state(){await init();return (await pool.query('SELECT owner_chat,baseline,paired_at FROM pudra_telegram_alert_state WHERE id=1')).rows[0]}
+ async function state(){await init();const s=(await pool.query('SELECT owner_chat,baseline,paired_at FROM pudra_telegram_alert_state WHERE id=1')).rows[0];if(s?.baseline?.depots?.length===5&&(!savedSnapshot||s.baseline.at>savedSnapshot.at))savedSnapshot=s.baseline;return s}
+ async function loadLookup(){if(lookupLoaded)return;if(!lookupLoadPromise)lookupLoadPromise=(async()=>{await init();const x=(await pool.query('SELECT snapshot,catalog,catalog_at FROM pudra_telegram_lookup_cache WHERE id=1')).rows[0];if(x?.snapshot?.depots?.length===5){savedSnapshotAt=Number(x.snapshot.at)||0;if(!savedSnapshot||x.snapshot.at>savedSnapshot.at)savedSnapshot=x.snapshot}if(Array.isArray(x?.catalog)){savedCatalog=x.catalog;savedCatalogAt=Number(x.catalog_at)||0;savedCodes=new Map(savedCatalog.map(a=>[id(a),a.lookupCodes||[]]))}await state();lookupLoaded=true;console.log('[Telegram] lookup cache restored',savedCatalog.length,'articles',savedSnapshot?.at||0)})().finally(()=>{lookupLoadPromise=null});return lookupLoadPromise}
+ const readSnapshot=()=>{const live=getSnapshot();return live?.depots?.length===5&&(!savedSnapshot||live.at>=savedSnapshot.at)?live:savedSnapshot};
+ const readArticles=()=>{const live=getArticlesCached();return live?.length?live:savedCatalog};
+ const readCodes=a=>[...new Set([...(getCodes?.(a)||[]),...(savedCodes.get(a)||[])])];
+ async function saveLookup(){await loadLookup();const live=getSnapshot();if(live?.depots?.length===5&&live.at>savedSnapshotAt){await pool.query('UPDATE pudra_telegram_lookup_cache SET snapshot=$1::jsonb WHERE id=1',[JSON.stringify(live)]);savedSnapshot=live;savedSnapshotAt=live.at;console.log('[Telegram] lookup stock snapshot saved',live.at)}const items=getArticlesCached();if(items?.length&&Date.now()-savedCatalogAt>=300000){const catalog=items.map(a=>({Id:id(a),Name:a.Name??a.name??'',Barcode:a.Barcode??a.barcode??'',Code:a.Code??a.code??'',Price:a.Price??a.price??null,lookupCodes:getCodes?.(id(a))||[]})).filter(a=>a.Id);const at=Date.now();await pool.query('UPDATE pudra_telegram_lookup_cache SET catalog=$1::jsonb,catalog_at=$2 WHERE id=1',[JSON.stringify(catalog),at]);savedCatalog=catalog;savedCodes=new Map(catalog.map(a=>[a.Id,a.lookupCodes]));savedCatalogAt=at;console.log('[Telegram] lookup catalog saved',catalog.length)}}
  async function telegram(method,data){
   let r;
   try{r=await fetch('https://api.telegram.org/bot'+token+'/'+method,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(15000)});}catch{throw Error('Telegram transport failure')}
@@ -135,7 +142,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   if(!r.ok)throw Error('Telegram document delivery failed: '+r.status);
   const result=await r.json();if(!result.ok)throw Error('Telegram document delivery failed');return result.result;
  }
- const stockBots=createStockBots({adminToken:token,publicBase,pool,init,state,getSnapshot,getArticlesCached,getCodes});
+ const stockBots=createStockBots({adminToken:token,publicBase,pool,init,state,getSnapshot:readSnapshot,getArticlesCached:readArticles,getCodes:readCodes,loadLookup});
  const menu=createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName:e=>e?.Name??e?.name??employeeNames[id(e)],pool,scannerMarkup:stockBots.scannerMarkup});
  async function setup(){
   if(!enabled)return;
@@ -219,6 +226,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   if(!enabled||running)return;running=true;
   try{
    const s=await state(),snap=monitorWork?.snap||getSnapshot();
+   try{await saveLookup()}catch(e){console.warn('[Telegram] lookup cache persistence failed',e?.code||'error')}
    await requestedTest(s);
    if(s.owner_chat){
     const menuKey='business-menu-v1|'+s.owner_chat;
@@ -258,6 +266,6 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   }catch(e){lastError='check_failed';console.warn('[Telegram] monitor check failed',e?.status||e?.code||'error')}
   finally{running=false}
  }
- function start(){if(!enabled)return;void setup();void stockBots.setup();void tick();setInterval(tick,60000).unref()}
+ function start(){if(!enabled)return;void setup();void stockBots.setup();void loadLookup().catch(()=>console.warn('[Telegram] lookup cache restore failed'));void tick();setInterval(tick,60000).unref()}
  return {handle,start};
 }

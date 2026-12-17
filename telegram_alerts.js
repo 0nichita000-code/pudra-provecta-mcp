@@ -27,20 +27,25 @@ function priceLines(alert,a){
  if(!lines.length)lines.push('Цена: нет данных в Provecta');
  return lines;
 }
-export function classify(before,after,available){
+export function isGiftCertificate(a){
+ const fields=[a?.Name,a?.name,a?.Group?.Name,a?.group?.name,typeof a?.Group==='string'?a.Group:'',typeof a?.group==='string'?a.group:''];
+ return fields.some(v=>/(?:certificat(?:e|ul|ele)?\s+(?:cadou|valoric)|gift\s*(?:card|certificate)|(?:подарочн\w*\s+)?сертификат|voucher\s+cadou|card\s+cadou)/iu.test(String(v||'')));
+}
+export function classify(before,after,available,elsewhere=available){
  if(after<0)return '🔴 ПРОДАЖА В МИНУС';
- if(after===0&&before>0)return '🟠 ПРОДАНА ПОСЛЕДНЯЯ ЕДИНИЦА';
+ if(after===0&&before>0&&elsewhere>0)return '🟠 ПРОДАНА ПОСЛЕДНЯЯ ЕДИНИЦА';
  if(after===1&&before>=2&&available>0)return '🟡 ОСТАЛАСЬ 1 ШТ. — ПОПОЛНИТЬ';
  return null;
 }
 // Only call exact balances reconstructed when the two verified observations reconcile
 // with sales and no other documented movement or uncertain boundary exists.
-export function buildAlerts(previous,current,documents,lots){
+export function buildAlerts(previous,current,documents,lots,getArticle=()=>null){
  const docs=new Map(documents.filter(d=>id(d)&&Number.isFinite(time(d))).map(d=>[id(d),d]));
  const movements=new Map();
  for(const l of lots){
   const d=docs.get(id(l.Document??l.document??l.DocumentId)),a=id(l.Article??l.article??l.ArticleId);
   const units=Math.abs(Number(l.Quantity??l.quantity));
+  if(isGiftCertificate(getArticle(a)||l.ArticleInfo||l.Article||{}))continue;
   if(!d||!a||!Number.isFinite(units)||!units)continue;
   const sale=isRetail(d);
   const locations=sale?[dep(d)]:[...new Set([id(d.CreditDepot),id(d.DebitDepot)].filter(Boolean))];
@@ -74,10 +79,11 @@ export function buildAlerts(previous,current,documents,lots){
   }
   const exact=candidates.length===1;
   const available=warehouseNow?q(warehouseNow,a):0;
+  const elsewhere=current.depots.some(d=>d.id!==location&&q(d,a)>0)?1:0;
   if(exact){
    let before=q(old,a);
    for(const r of candidates[0]){
-    const after=before-r.units,title=classify(before,after,available);
+    const after=before-r.units,title=classify(before,after,available,elsewhere);
     if(title)output.push({key:id(r.d)+'|'+a,article:a,location,doc:r.d,units:r.units,prices:r.prices,before,after,title,exact:true});
     before=after;
    }
@@ -85,7 +91,7 @@ export function buildAlerts(previous,current,documents,lots){
    // Report an observed low/negative current balance, not an invented sale-time balance.
    const candidates=all.filter(r=>r.sale&&time(r.d)<=now.start);
    const last=candidates.at(-1),observed=q(now,a);
-   const title=observed<0?'🔴 ОТРИЦАТЕЛЬНЫЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===0?'🟠 НУЛЕВОЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===1&&available>0?'🟡 ОСТАЛАСЬ 1 ШТ. — ПРОВЕРИТЬ ПОПОЛНЕНИЕ':null;
+   const title=observed<0?'🔴 ОТРИЦАТЕЛЬНЫЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===0&&elsewhere>0?'🟠 НУЛЕВОЙ ОСТАТОК ПОСЛЕ ПРОДАЖИ':observed===1&&available>0?'🟡 ОСТАЛАСЬ 1 ШТ. — ПРОВЕРИТЬ ПОПОЛНЕНИЕ':null;
    if(last&&title)output.push({key:id(last.d)+'|'+a,article:a,location,doc:last.d,units:last.units,prices:last.prices,after:observed,title,exact:false});
   }
  }
@@ -231,7 +237,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
     const lots=monitorWork.lots??(monitorWork.lots=await getLots(new Date(from).toISOString(),new Date(to).toISOString()));
     const withLots=new Set(lots.map(l=>id(l.Document??l.document??l.DocumentId??l.documentId)));
     if(retail.some(d=>!withLots.has(id(d)))){monitorWork.documents=null;monitorWork.lots=null;console.warn('[Telegram] incomplete receipt lines',retail.filter(d=>!withLots.has(id(d))).length,'of',retail.length);throw Error('Incomplete sales lines')}
-    const alerts=buildAlerts(prev,snap,relevant,lots).filter(a=>time(a.doc)>Date.parse(s.paired_at));
+    const alerts=buildAlerts(prev,snap,relevant,lots,getArticle).filter(a=>time(a.doc)>Date.parse(s.paired_at));
     if(alerts.length&&Date.now()-employeeAt>=12*3600000)await refreshEmployees();
     const flags=new Map((await pool.query('SELECT kind,enabled FROM pudra_telegram_alert_preferences')).rows.map(x=>[x.kind,x.enabled]));
     for(const a of alerts){

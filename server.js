@@ -1681,4 +1681,6 @@ httpServer.listen(PORT, "0.0.0.0", () => {
     .catch(e => console.error("Warm-up failed", e?.message || e));
   setInterval(startBulkBarcodeSync, 10 * 60 * 1000).unref();
   setInterval(() => refreshStockCache(false).catch(() => {}), 2 * 60 * 1000).unref();
+  // Retry catalog independently when startup warm-up is throttled.
+  setInterval(() => {if(!articleCache.items.length||Date.now()-articleCache.at>30*60*1000)getArticles(false).catch(()=>{});}, 90*1000).unref();
 });

@@ -30,7 +30,8 @@ export function findStock(query,articles,snap,getCodes=()=>[]){
 const fmt=t=>new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Chisinau',dateStyle:'short',timeStyle:'short'}).format(t);
 const stockText=p=>['📦 '+p.name,'Штрихкод: '+p.barcode,'🏷 Цена: '+(p.price===null?'нет данных':p.price.toFixed(2)+' MDL'),'',...p.locations.map(x=>x.name+': '+x.quantity+' шт.'),'','Снимок: '+fmt(p.updated)].join('\n');
 export function createStockBots({adminToken,publicBase,pool,init,state,getSnapshot,getArticlesCached,getCodes}){
- const staffToken=process.env.PUDRA_STOCK_TELEGRAM_TOKEN||'';
+ const configuredStaffToken=process.env.PUDRA_STOCK_TELEGRAM_TOKEN||'';
+ const staffToken=configuredStaffToken!==adminToken?configuredStaffToken:'';
  const staffSecret=staffToken?createHmac('sha256',staffToken).update('pudra-stock-webhook-v1').digest('hex'):'';
  const base=new URL(publicBase);
  const scannerMarkup=role=>({inline_keyboard:[[{text:'📷 Сканировать / искать товар',web_app:{url:new URL('/telegram/stock/'+role,base).toString()}}]]});

@@ -18,18 +18,19 @@ export function verifyInitData(raw,token,now=Date.now()){
 }
 export function findStock(query,articles,snap,getCodes=()=>[]){
  if(!snap)return {error:'Остатки ещё синхронизируются. Повторите позже.'};
+ if(!articles?.length)return {error:'Каталог товаров ещё загружается из Provecta. Повторите позже.'};
  const v=String(query||'').trim().toLowerCase();
  if(v.length<2||v.length>100)return {error:'Введите название, артикул или штрихкод.'};
  const main=articles.filter(a=>[a.Barcode,a.barcode,a.Code,a.code,...getCodes(id(a))].some(x=>String(x??'').toLowerCase()===v));
  const hits=main.length?main:articles.filter(a=>String(a.Name??a.name??'').toLowerCase().includes(v));
- return {count:hits.length,products:hits.slice(0,20).map(a=>{
+ return {count:hits.length,stale:Date.now()-snap.at>10*60000,products:hits.slice(0,20).map(a=>{
   const p=a.Price??a.price,price=p===null||p===undefined||p===''||!Number.isFinite(Number(p))?null:Number(p);
   return {name:String(a.Name??a.name??''),barcode:String(a.Barcode??a.barcode??''),code:String(a.Code??a.code??''),price,locations:snap.depots.map(d=>({name:label(d.name),quantity:Number(d.qty[id(a)]??0),updated:d.end})),updated:snap.at};
  })};
 }
 const fmt=t=>new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Chisinau',dateStyle:'short',timeStyle:'short'}).format(t);
 const stockText=p=>['📦 '+p.name,'Штрихкод: '+p.barcode,'🏷 Цена: '+(p.price===null?'нет данных':p.price.toFixed(2)+' MDL'),'',...p.locations.map(x=>x.name+': '+x.quantity+' шт.'),'','Снимок: '+fmt(p.updated)].join('\n');
-export function createStockBots({adminToken,publicBase,pool,init,state,getSnapshot,getArticlesCached,getCodes}){
+export function createStockBots({adminToken,publicBase,pool,init,state,getSnapshot,getArticlesCached,getCodes,loadLookup=async()=>{}}){
  const configuredStaffToken=process.env.PUDRA_STOCK_TELEGRAM_TOKEN||'';
  const staffToken=configuredStaffToken!==adminToken?configuredStaffToken:'';
  const staffSecret=staffToken?createHmac('sha256',staffToken).update('pudra-stock-webhook-v1').digest('hex'):'';
@@ -63,7 +64,7 @@ export function createStockBots({adminToken,publicBase,pool,init,state,getSnapsh
   if(p==='/telegram/stock/zxing.js'&&req.method==='GET'){try{const root=join(process.cwd(),'node_modules','@zxing','browser','umd');let b;for(const name of ['zxing-browser.min.js','zxing-browser.js','index.min.js','index.js']){try{b=await readFile(join(root,name));break}catch{}}if(!b){console.warn('[PUDRA STOCK] ZXing browser bundle not found');throw Error('Scanner bundle missing')}res.writeHead(200,{'content-type':'application/javascript','cache-control':'public, max-age=3600','x-content-type-options':'nosniff'});res.end(b)}catch{res.writeHead(404).end()}return true}
   const match=/^\/telegram\/stock\/(admin|staff)(\/lookup)?$/.exec(p);
   if(match){const role=match[1];if(!match[2]&&req.method==='GET'){try{const html=await readFile(new URL('./telegram_stock.html',import.meta.url));res.writeHead(200,{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self' https://telegram.org 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors https://web.telegram.org https://*.telegram.org; base-uri 'none'; form-action 'none'"});res.end(html)}catch{res.writeHead(503).end()}return true}
-   if(match[2]&&req.method==='POST'){try{const b=await body(req),chat=verifyInitData(b.initData,role==='admin'?adminToken:staffToken);if(!chat||!await allowed(role,chat)){json(res,403,{error:'Нет доступа. Откройте сканер из своего авторизованного Telegram.'});return true}json(res,200,findStock(b.query,getArticlesCached(),getSnapshot(),getCodes))}catch{json(res,503,{error:'Данные временно недоступны.'})}return true}
+   if(match[2]&&req.method==='POST'){try{const b=await body(req),chat=verifyInitData(b.initData,role==='admin'?adminToken:staffToken);if(!chat||!await allowed(role,chat)){json(res,403,{error:'Нет доступа. Откройте сканер из своего авторизованного Telegram.'});return true}await loadLookup();json(res,200,findStock(b.query,getArticlesCached(),getSnapshot(),getCodes))}catch{json(res,503,{error:'Данные временно недоступны.'})}return true}
    json(res,405,{error:'Method not allowed'});return true
   }
   if(p!=='/telegram/pudra-stock')return false;
@@ -76,7 +77,7 @@ export function createStockBots({adminToken,publicBase,pool,init,state,getSnapsh
     await staffSend(chat,'Доступ закрыт. Попросите администратора PUDRA выдать одноразовую ссылку.');res.writeHead(200).end();return true
    }
    if(t.startsWith('/start')||t==='/menu'||t==='/scan'||!t)await staffHome(chat);
-   else{const result=findStock(t,getArticlesCached(),getSnapshot(),getCodes);await staffSend(chat,result.error||(result.products.length?result.products.slice(0,5).map(stockText).join('\n\n———\n\n'):'Товар не найден.'),scannerMarkup('staff'))}
+   else{await loadLookup();const result=findStock(t,getArticlesCached(),getSnapshot(),getCodes);await staffSend(chat,result.error||(result.products.length?(result.stale?'⚠️ Последние сохранённые остатки. Обновление продолжается.\n\n':'')+result.products.slice(0,5).map(stockText).join('\n\n———\n\n'):'Товар не найден.'),scannerMarkup('staff'))}
    res.writeHead(200).end()
   }catch{res.writeHead(503).end()}
   return true

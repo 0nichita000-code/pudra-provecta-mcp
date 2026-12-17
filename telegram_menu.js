@@ -16,20 +16,20 @@ const inline=rows=>({inline_keyboard:rows.map(r=>r.map(([text,callback_data])=>(
 const back=[['🏠 Главное меню','home']];
 const menus={
  sales:[[['Сегодня','sales:today'],['Вчера','sales:yesterday']],[['Этот месяц','sales:month']],[['ТОП товаров сегодня','top:today']],[['📑 Отчёт по магазину','daily:choose']],back],
- stocks:[[['🔍 Найти товар','search'],['🔴 Минусовые','stock:negative']],[['🟠 Нулевые','stock:zero'],['🟡 Осталась 1 шт.','stock:one']],back],
+ stocks:[[['📷 Сканировать товар','scan']],[['🔍 Найти товар','search'],['🔴 Минусовые','stock:negative']],[['🟠 Нулевые','stock:zero'],['🟡 Осталась 1 шт.','stock:one']],back],
  alerts:[[['История уведомлений','history'],['Проверка доставки','test']],[['Настройки типов','alertsettings']],back],
  plans:[[['Выполнение за месяц','plans:show']],[['Установить план','plans:edit']],back],
  replenish:[[['Пополнить со склада','stock:replenish']],back],
  employees:[[['Кассиры сегодня','employees:today']],back],
  analytics:[[['Средний чек и выручка','analytics:today']],[['За месяц','analytics:month'],['ТОП товаров сегодня','top:today']],back],
- settings:[[['Статус подключения','status'],['Тест уведомления','test']],[['Типы уведомлений','alertsettings']],[['🔽 Скрыть меню','hide']],back]
+ settings:[[['Статус подключения','status'],['Тест уведомления','test']],[['Типы уведомлений','alertsettings']],[['Пригласить продавца','stockinvite']],[['🔽 Скрыть меню','hide']],back]
 };
 const names={'📊 Продажи':'sales','📦 Остатки':'stocks','🔔 Уведомления':'alerts','🎯 Планы':'plans','🚚 Пополнение':'replenish','👥 Сотрудники':'employees','📈 Аналитика':'analytics','⚙️ Настройки':'settings'};
 const titles={sales:'📊 ПРОДАЖИ',stocks:'📦 ОСТАТКИ',alerts:'🔔 УВЕДОМЛЕНИЯ',plans:'🎯 ПЛАНЫ ПРОДАЖ',replenish:'🚚 ПОПОЛНЕНИЕ',employees:'👥 СОТРУДНИКИ',analytics:'📈 АНАЛИТИКА',settings:'⚙️ НАСТРОЙКИ'};
-export function createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName,pool}){
+export function createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName,pool,scannerMarkup}){
  const pending=new Map(),cache=new Map(),inflight=new Map(),dailyCache=new Map(),dailyInflight=new Map();
  const home=chat=>send(chat,'PUDRA | BUSINESS CONTROL\n\nВыберите нужный раздел. Данные продаж и остатков поступают из Provecta.',mainKeyboard);
- const section=(chat,key)=>send(chat,titles[key]+'\nВыберите действие.',inline(menus[key]));
+ const section=(chat,key)=>{const markup=inline(menus[key]);if(key==='stocks'&&scannerMarkup)markup.inline_keyboard[0]=scannerMarkup('admin').inline_keyboard[0];return send(chat,titles[key]+'\nВыберите действие.',markup)};
  function window(period){
   const now=Date.now(),today=day(now),d=period==='yesterday'?isoDay(today,-1):period==='month'?today.slice(0,7)+'-01':today;
   const from=localMidnight(d),to=period==='yesterday'?localMidnight(today)-1:now;
@@ -116,7 +116,7 @@ export function createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCac
  const barcode=(map,a)=>map.get(a)?.Barcode??map.get(a)?.barcode??'—';
  const quantity=(d,a)=>Number(d.qty[a]??0);
  function productText(s,map,a){
-  return ['📦 '+aname(map,a),'Штрихкод: '+barcode(map,a),'',...s.depots.map(d=>label(d.name)+': '+num(quantity(d,a))+' шт. ('+stamp(d.end)+')'),'','Остатки из Provecta; время обновления указано отдельно для каждого магазина.'].join('\n');
+  return ['📦 '+aname(map,a),'Штрихкод: '+barcode(map,a),'🏷 Цена: '+(finite(map.get(a)?.Price??map.get(a)?.price)===null?'нет данных':money(finite(map.get(a)?.Price??map.get(a)?.price))),'',...s.depots.map(d=>label(d.name)+': '+num(quantity(d,a))+' шт. ('+stamp(d.end)+')'),'','Остатки из Provecta; время обновления указано отдельно для каждого магазина.'].join('\n');
  }
  async function search(chat,query){
   const s=snapshot(),map=articleMap(),v=query.trim().toLowerCase();if(v.length<2)return send(chat,'Введите не менее двух символов или штрихкод.');

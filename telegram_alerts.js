@@ -1,5 +1,6 @@
 import {createHmac,timingSafeEqual} from 'node:crypto';
 import pg from 'pg';
+import {createStockBots} from './telegram_stock.js';
 import {createBusinessMenu,mainKeyboard} from './telegram_menu.js';
 const {Pool}=pg;
 const warehouse='DEPOZIT RISCANI';
@@ -98,7 +99,7 @@ export function buildAlerts(previous,current,documents,lots,getArticle=()=>null)
  return output;
 }
 
-export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,getArticlesCached,apiGet,asArray,publicBase}){
+export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticle,getArticlesCached,getCodes,apiGet,asArray,publicBase}){
  const token=process.env.PUDRA_TELEGRAM_TOKEN||'',pair=process.env.PUDRA_TELEGRAM_PAIR_CODE||'';
  const db=process.env.PUDRA_TELEGRAM_DATABASE_URL||'';
  const enabled=!!(token&&pair&&publicBase);
@@ -134,14 +135,15 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   if(!r.ok)throw Error('Telegram document delivery failed: '+r.status);
   const result=await r.json();if(!result.ok)throw Error('Telegram document delivery failed');return result.result;
  }
- const menu=createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName:e=>e?.Name??e?.name??employeeNames[id(e)],pool});
+ const stockBots=createStockBots({adminToken:token,publicBase,pool,init,state,getSnapshot,getArticlesCached,getCodes});
+ const menu=createBusinessMenu({send,sendDocument,getSnapshot,getArticlesCached,getDocuments,getLots,getEmployeeName:e=>e?.Name??e?.name??employeeNames[id(e)],pool,scannerMarkup:stockBots.scannerMarkup});
  async function setup(){
   if(!enabled)return;
-  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message','callback_query']});console.log('[Telegram] webhook registered');await telegram('setMyCommands',{commands:[{command:'menu',description:'Главное меню'},{command:'status',description:'Статус Provecta и уведомлений'},{command:'test',description:'Пробное уведомление'},{command:'stock',description:'Поиск товара'},{command:'report',description:'Дневной Excel по магазину'},{command:'hide',description:'Скрыть клавиатуру'}]});}
+  try{await telegram('setWebhook',{url:new URL('/telegram/pudra',publicBase).toString(),secret_token:secret,allowed_updates:['message','callback_query']});console.log('[Telegram] webhook registered');await telegram('setMyCommands',{commands:[{command:'menu',description:'Главное меню'},{command:'status',description:'Статус Provecta и уведомлений'},{command:'test',description:'Пробное уведомление'},{command:'stock',description:'Поиск товара'},{command:'report',description:'Дневной Excel по магазину'},{command:'hide',description:'Скрыть клавиатуру'},{command:'scan',description:'Камера и цены товаров'},{command:'stockinvite',description:'Пригласить продавца в PUDRA STOCK'},{command:'stockusers',description:'Доступ сотрудников'}]});}
   catch(e){console.warn('[Telegram] setup failed',e?.code||'setup_error');setTimeout(setup,60000).unref()}
  }
  async function handle(req,res,url){
-  if(url.pathname!=='/telegram/pudra')return false;
+  if(url.pathname!=='/telegram/pudra')return stockBots.handle(req,res,url);
   const reply=(status)=>{res.writeHead(status,{'cache-control':'no-store'}).end()};
   if(!enabled||req.method!=='POST'||!same(req.headers['x-telegram-bot-api-secret-token'],secret)){reply(403);return true}
   try{
@@ -180,7 +182,7 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
     }else{
      // Acknowledge the webhook before slower Provecta reads; Telegram will not
      // retry an accepted menu command solely because the upstream is slow.
-     reply(200);void menu.handle(chat,text,!!callback).then(handled=>{if(!handled)return menu.home(chat)}).catch(()=>console.warn('[Telegram menu] send failed'));return true;
+     reply(200);void (async()=>{if(await stockBots.adminCommand(chat,text,send))return;if(!await menu.handle(chat,text,!!callback))await menu.home(chat)})().catch(async()=>{console.warn('[Telegram menu] send failed');try{await send(chat,'Действие временно недоступно. Повторите позже.')}catch{}});return true;
     }
    }
    reply(200);
@@ -256,6 +258,6 @@ export function createTelegramAlerts({getSnapshot,getDocuments,getLots,getArticl
   }catch(e){lastError='check_failed';console.warn('[Telegram] monitor check failed',e?.status||e?.code||'error')}
   finally{running=false}
  }
- function start(){if(!enabled)return;void setup();void tick();setInterval(tick,60000).unref()}
+ function start(){if(!enabled)return;void setup();void stockBots.setup();void tick();setInterval(tick,60000).unref()}
  return {handle,start};
 }

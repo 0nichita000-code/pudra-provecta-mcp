@@ -28,7 +28,7 @@ export function createControlSync({getArticles,getDepots,simpleArticle,simpleDep
      if(value===null||value===undefined)throw Error('Empty balance response');const rows=asArray(value);
      if(!Array.isArray(value)&&!rows.length)throw Error('Unrecognized balance response');
      const aggregate=new Map();for(const row of rows){const product=idOf(row.Article??row.article??row.ArticleId??row.articleId),quantity=Number(row.BalanceQuantitySum??row.balanceQuantitySum);if(!product||!Number.isFinite(quantity))throw Error('Invalid balance row');aggregate.set(product,(aggregate.get(product)||0)+quantity)}
-     const at=new Date().toISOString();for(const [product,quantity]of aggregate)balances.push({product,depot:d.id,quantity});stockStatus.push({depot:d.id,complete:true,rows:aggregate.size,at});
+     const at=new Date(Number(value.sourceUpdatedAt)||Date.now()).toISOString();for(const [product,quantity]of aggregate)balances.push({product,depot:d.id,quantity});stockStatus.push({depot:d.id,complete:true,rows:aggregate.size,at});
     }catch(e){stockStatus.push({depot:d.id,complete:false,error:String(e.message||e).slice(0,200),at:null})}
    }));publish()}
   }catch(e){lastError=String(e.message||e).slice(0,250)}finally{running=false}

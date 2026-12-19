@@ -31,7 +31,7 @@ const SHARED_STOCK_ORIGIN="https://pudra-stock.calmring.chatgpt.site";
 const SHARED_DEPOT_IDS=new Set(["ab5bfb42-ab4a-f111-8cc5-9c6b0045fe69","7c85d759-5c4f-f111-8cc5-9c6b0045fe69","4562d353-5c4f-f111-8cc5-9c6b0045fe69","e8d7f75f-5c4f-f111-8cc5-9c6b0045fe69","10d8bec8-1379-f111-8cc9-9c6b0045fe69"]);
 const WAREHOUSE_ID="ab5bfb42-ab4a-f111-8cc5-9c6b0045fe69";
 async function sharedSync(path,options={}){
- const response=await fetch(SHARED_STOCK_ORIGIN+"/stock/api/sync/"+path,{...options,headers:{...options.headers,"x-pudra-sync-key":SHARED_SYNC_KEY},signal:AbortSignal.timeout(26000)});
+ const response=await fetch(SHARED_STOCK_ORIGIN+"/stock/api/sync/"+path,{...options,headers:{...options.headers,"x-pudra-sync-key":SHARED_SYNC_KEY},signal:AbortSignal.timeout(path.startsWith('balance?')?58000:12000)});
  if(!response.ok)throw Object.assign(Error("Central stock temporarily unavailable ("+response.status+")"),{status:response.status===401?503:response.status});
  return response.json();
 }

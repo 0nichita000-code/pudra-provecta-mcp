@@ -31,13 +31,13 @@ export function createShopCatalog({getArticles,simpleArticle,idOf,asArray,apiGet
  async function refresh(){
   if(running)return running;
   running=(async()=>{try{
-   const [articles,balances]=await Promise.all([getArticles(true),apiGet('/v1/resume/currentBalance',{depotId:[SHOP_DEPOT]})]);
+   const [articles,balances]=await Promise.all([getArticles(false),apiGet('/v1/resume/currentBalance',{depotId:[SHOP_DEPOT]})]);
    if(!Array.isArray(articles)||!articles.length||balances===null||balances===undefined)throw Error('Incomplete source');
    const rows=asArray(balances);if(!Array.isArray(balances)&&!rows.length)throw Error('Unrecognized source');
    const rawProducts=publicProducts(articles,balances,{simpleArticle,idOf,asArray});
    // Gallery lookup belongs to the periodic shop refresh, never to stock scans.
    const products=enrichPhotos?await enrichPhotos(rawProducts,{timeoutMs:8000}):rawProducts;
-   snapshot={products,updatedAt:new Date().toISOString()};lastError=false;
+   snapshot={products,updatedAt:new Date(Number(balances.sourceUpdatedAt)||Date.now()).toISOString()};lastError=false;
   }catch{lastError=true;}finally{running=null;}})();return running;
  }
  const timer=setInterval(()=>{void refresh();void refreshBranches()},SHOP_INTERVAL);timer.unref();void refresh();void refreshBranches();

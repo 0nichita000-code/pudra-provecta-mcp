@@ -26,6 +26,44 @@ const OAUTH_SIGNING_SECRET = process.env.OAUTH_SIGNING_SECRET || MCP_ACCESS_TOKE
 const OAUTH_CONNECT_CODE = process.env.OAUTH_CONNECT_CODE || (MCP_ACCESS_TOKEN ? crypto.createHash("sha256").update(`pudra-connect:${MCP_ACCESS_TOKEN}`).digest("hex").slice(0, 12).toUpperCase() : "");
 const OAUTH_SCOPE = "pudra.read";
 const usedAuthorizationCodes = new Set();
+const SHARED_SYNC_KEY=process.env.PUDRA_SYNC_KEY||"";
+const SHARED_STOCK_ORIGIN="https://pudra-stock.calmring.chatgpt.site";
+const SHARED_DEPOT_IDS=new Set(["ab5bfb42-ab4a-f111-8cc5-9c6b0045fe69","7c85d759-5c4f-f111-8cc5-9c6b0045fe69","4562d353-5c4f-f111-8cc5-9c6b0045fe69","e8d7f75f-5c4f-f111-8cc5-9c6b0045fe69","10d8bec8-1379-f111-8cc9-9c6b0045fe69"]);
+const WAREHOUSE_ID="ab5bfb42-ab4a-f111-8cc5-9c6b0045fe69";
+async function sharedSync(path,options={}){
+ const response=await fetch(SHARED_STOCK_ORIGIN+"/stock/api/sync/"+path,{...options,headers:{...options.headers,"x-pudra-sync-key":SHARED_SYNC_KEY},signal:AbortSignal.timeout(26000)});
+ if(!response.ok)throw Object.assign(Error("Central stock temporarily unavailable ("+response.status+")"),{status:response.status===401?503:response.status});
+ return response.json();
+}
+async function reserveSharedQuota(){
+ if(!SHARED_SYNC_KEY)return;
+ const deadline=Date.now()+45000;
+ do{
+  const grant=await sharedSync("quota",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
+  if(grant.allowed===true)return;
+  const delay=Math.max(1000,Math.min(61000,Number(grant.retryAfterMs)||5000));
+  if(Date.now()+delay>deadline)break;
+  await sleep(delay+Math.floor(Math.random()*400));
+ }while(Date.now()<deadline);
+ throw Object.assign(Error("Provecta shared budget reserved for client stock"),{status:429});
+}
+async function reportSharedBackoff(seconds){
+ if(!SHARED_SYNC_KEY)return;
+ try{await sharedSync("quota",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({backoff:true,retryAfter:seconds})});}catch{}
+}
+async function readSharedBalance(depotId){
+ const raw=await sharedSync("balance?depotId="+encodeURIComponent(depotId));
+ if(raw.depotId!==depotId||!Array.isArray(raw.rows)||!Number.isFinite(raw.updatedAt)||raw.updatedAt>Date.now()+60000||Date.now()-raw.updatedAt>180000)throw Object.assign(Error("Central balance is not fresh"),{status:503});
+ const rows=raw.rows.map(r=>{if(typeof r.id!=="string"||!Number.isFinite(r.quantity))throw Error("Invalid central balance");return {ArticleId:r.id,BalanceQuantitySum:r.quantity};});
+ Object.defineProperties(rows,{sourceUpdatedAt:{value:raw.updatedAt},sourceStartedAt:{value:Number(raw.startedAt)||raw.updatedAt}});
+ return rows;
+}
+async function warmWarehouse(){
+ if(!SHARED_SYNC_KEY)return;
+ // Maintains the warehouse snapshot while the bot service is running; customers
+ // and staff read the same persistent source. No direct Provecta call here.
+ try{await readSharedBalance(WAREHOUSE_ID);}catch{}
+}
 
 let authCache = { token: "", client: "", expiresAt: 0 };
 let articleCache = { at: 0, items: [], byId: new Map(), byBarcode: new Map() };
@@ -39,6 +77,7 @@ async function fetchJson(url, options = {}, retries = 2) {
   let lastErr;
   for (let i = 0; i <= retries; i++) {
     try {
+      await reserveSharedQuota();
       const controller = new AbortController();
       const { timeoutMs = 45000, ...requestOptions } = options;
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -51,6 +90,7 @@ async function fetchJson(url, options = {}, retries = 2) {
         const detail = typeof data === "string" ? data.slice(0, 1000) : JSON.stringify(data)?.slice(0, 1000);
         const err = new Error(`Provecta HTTP ${r.status} ${r.statusText}${detail ? ` | ${detail}` : ""}`);
         err.status = r.status;
+        if(r.status===429)await reportSharedBackoff(Number(r.headers.get("retry-after"))||Number(data?.message?.parameters?.[3])||60);
         err.body = typeof data === "string" ? data.slice(0, 1000) : data;
         throw err;
       }
@@ -640,6 +680,8 @@ async function legacySearchAdditionalBarcode(barcode) {
 }
 
 async function apiGet(path, params = {}, retryAuth = true) {
+  const ids=[].concat(params.depotId||[]);
+  if(SHARED_SYNC_KEY&&path==="/v1/resume/currentBalance"&&Object.keys(params).length===1&&ids.length===1&&SHARED_DEPOT_IDS.has(String(ids[0])))return readSharedBalance(String(ids[0]));
   let a = await login(false);
   const u = new URL(`${BASE}${path}`);
   for (const [key, value] of Object.entries(params || {})) {
@@ -852,7 +894,7 @@ async function refreshStockCache(force = false) {
     const telegramTimes = telegramEnabled ? stockCache.telegramTimes : new Map();
     // Keep successful depot reads across retry rounds rather than repeatedly
     // consuming the limited API quota on already verified depots.
-    const pending = telegramEnabled ? depots.filter(d=>!telegramTimes.has(d.id)) : depots;
+    const pending = (telegramEnabled ? depots.filter(d=>!telegramTimes.has(d.id)||Date.now()-telegramTimes.get(d.id).end>180000) : depots).sort((a,b)=>a.id===WAREHOUSE_ID?-1:b.id===WAREHOUSE_ID?1:0);
     // Fewer simultaneous heavy balance queries protect the upstream API.
     // Commit each depot as soon as it succeeds; another depot must not block it.
     for (let offset = 0; offset < pending.length; offset += 2) {
@@ -871,7 +913,7 @@ async function refreshStockCache(force = false) {
             if (id && Number.isFinite(q)) parsed.push({id,quantity:q});
           }
           if (!parsed.length) throw Error("No valid stock records");
-          telegramTimes.set(d.id,{start:started,end:Date.now()});
+          telegramTimes.set(d.id,{start:Number(raw.sourceStartedAt)||started,end:Number(raw.sourceUpdatedAt)||Date.now()});
           for (const [id,xs] of stockCache.byArticle) {
             const kept = xs.filter(z=>z.id!==d.id);
             if (kept.length) stockCache.byArticle.set(id,kept);
@@ -892,13 +934,13 @@ async function refreshStockCache(force = false) {
     stockCache.ready = depots.every(d=>stockCache.readyDepots.has(d.id));
     stockCache.lastErrors=errors;
     if (!errors.length && stockCache.ready) {
-      stockCache.at=Date.now();
+      stockCache.at=telegramTimes.size===depots.length?Math.min(...Array.from(telegramTimes.values(),v=>v.end)):Date.now();
       stockCache.lastSuccessAt=stockCache.at;
       if(process.env.PUDRA_TELEGRAM_TOKEN && telegramTimes.size===depots.length){
         const locations=depots.map(d=>({id:d.id,name:String(d.name).toUpperCase().trim(),...telegramTimes.get(d.id),qty:Object.create(null)}));
         const byDepot=new Map(locations.map(d=>[d.id,d]));
         for(const [article,rows] of stockCache.byArticle)for(const row of rows){const loc=byDepot.get(row.id);if(loc)loc.qty[article]=row.quantity;}
-        stockCache.telegramSnapshot={at:stockCache.at,depots:locations};
+        if(Date.now()-stockCache.at<=180000)stockCache.telegramSnapshot={at:stockCache.at,depots:locations};
         if(telegramEnabled)stockCache.telegramTimes=new Map();
       }
       console.log("Stock cache verified:",stockCache.byArticle.size,"products in",depots.length,"depots");
@@ -1676,8 +1718,9 @@ async function probeNarrowStockQuery() {
 httpServer.listen(PORT, "0.0.0.0", () => {
   console.log(`PUDRA Provecta MCP listening on :${PORT}${MCP_PATH}`);
   telegramAlerts.start();
+  void warmWarehouse();setInterval(warmWarehouse,60000).unref();
   Promise.all([getArticles(false), getDepots(false)])
-    .then(() => {startBulkBarcodeSync();void probeNarrowStockQuery();return refreshStockCache(true);})
+    .then(() => {startBulkBarcodeSync();if(!SHARED_SYNC_KEY)void probeNarrowStockQuery();return refreshStockCache(true);})
     .catch(e => console.error("Warm-up failed", e?.message || e));
   setInterval(startBulkBarcodeSync, 10 * 60 * 1000).unref();
   setInterval(() => refreshStockCache(false).catch(() => {}), 2 * 60 * 1000).unref();

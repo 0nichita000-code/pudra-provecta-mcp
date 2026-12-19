@@ -883,7 +883,7 @@ async function getArticles(force = false) {
 
 async function refreshStockCache(force = false) {
   if (stockCache.refreshing) return;
-  if (!force && stockCache.ready && Date.now() - stockCache.at < 2 * 60 * 1000) return;
+  if (!force && stockCache.ready && Date.now() - stockCache.at < (SHARED_SYNC_KEY?90000:2*60*1000)) return;
   stockCache.refreshing = true;
   try {
     const allowed = new Set(["PUDRA ORHEI","PUDRA GLODENI","PUDRA BALTI","PUDRA BALTI PINK","DEPOZIT RISCANI"]);
@@ -894,7 +894,7 @@ async function refreshStockCache(force = false) {
     const telegramTimes = telegramEnabled ? stockCache.telegramTimes : new Map();
     // Keep successful depot reads across retry rounds rather than repeatedly
     // consuming the limited API quota on already verified depots.
-    const pending = (telegramEnabled ? depots.filter(d=>!telegramTimes.has(d.id)||Date.now()-telegramTimes.get(d.id).end>180000) : depots).sort((a,b)=>a.id===WAREHOUSE_ID?-1:b.id===WAREHOUSE_ID?1:0);
+    const pending = (telegramEnabled ? depots.filter(d=>!telegramTimes.has(d.id)||Date.now()-telegramTimes.get(d.id).end>(SHARED_SYNC_KEY?90000:180000)) : depots).sort((a,b)=>a.id===WAREHOUSE_ID?-1:b.id===WAREHOUSE_ID?1:0);
     // Fewer simultaneous heavy balance queries protect the upstream API.
     // Commit each depot as soon as it succeeds; another depot must not block it.
     for (let offset = 0; offset < pending.length; offset += 2) {
@@ -1723,7 +1723,7 @@ httpServer.listen(PORT, "0.0.0.0", () => {
     .then(() => {startBulkBarcodeSync();if(!SHARED_SYNC_KEY)void probeNarrowStockQuery();return refreshStockCache(true);})
     .catch(e => console.error("Warm-up failed", e?.message || e));
   setInterval(startBulkBarcodeSync, 10 * 60 * 1000).unref();
-  setInterval(() => refreshStockCache(false).catch(() => {}), 2 * 60 * 1000).unref();
+  setInterval(() => refreshStockCache(false).catch(() => {}), SHARED_SYNC_KEY?60000:2*60*1000).unref();
   // Retry catalog independently when startup warm-up is throttled.
   setInterval(() => {if(!articleCache.items.length||Date.now()-articleCache.at>30*60*1000)getArticles(false).catch(()=>{});}, 90*1000).unref();
 });
